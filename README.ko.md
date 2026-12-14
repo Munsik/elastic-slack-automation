@@ -1,10 +1,26 @@
-# Elastic × Slack Bot — Agent Builder 대화 & Workflows 실행
+# Elastic x Slack 봇: Slack 스레드에서 Agent Builder 대화와 Workflows 실행
 
 [English](./README.md) | **한국어**
 
-> Slack 채널 안에서 **Kibana를 거의 열지 않고**, Elastic의 AI Agent와 자연어로 대화하고
-> 자동화 Workflow를 골라 실행하는 데모(POV)입니다. 모든 결과는 메시지 **스레드**로 달리고,
-> 자세히 보고 싶으면 **Kibana 딥링크 버튼** 한 번으로 넘어갑니다.
+**Kibana를 열지 않고 Slack에서 Elastic AI agent에게 묻고 Elastic Workflows를 실행합니다.**
+
+## 해결하려는 문제
+
+Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은 Slack에서 일합니다.
+질문할 때마다 도구를 바꿔야 하니, agent를 쓸 수 있는 만큼 쓰지 못합니다.
+
+## 하는 일
+
+- 봇을 멘션해서 질문하면 agent가 스레드에 답합니다. 생각하고, tool을 부르고, 답을 쓰는 진행 상황도
+  보여 줍니다. 같은 스레드에 답하면 대화가 이어집니다.
+- `workflow`라고 하면 목록에서 하나를 고르고, workflow 입력값으로 만든 폼을 채우면 결과가 스레드에
+  달립니다.
+- 답마다 Kibana의 같은 대화나 실행 화면으로 가는 링크가 붙습니다.
+- Python 프로세스 하나이고 밖으로 나가는 연결만 쓰므로 노트북에서 POV를 돌릴 수 있습니다. 실제 운영에서
+  무엇이 바뀌는지는 [POV → Production 전환 가이드](#pov--production-전환-가이드)에 있습니다.
+
+제품이 아니라 POV입니다. 호출하는 API 일부는 마이너 버전에 따라 바뀔 수 있으니
+[스택 버전에 따라 확인할 것](#스택-버전에-따라-확인할-것)을 먼저 보세요.
 
 ---
 
