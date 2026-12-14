@@ -1,10 +1,26 @@
-# Elastic × Slack Bot — Chat with Agent Builder & Run Workflows
+# Elastic x Slack bot: Agent Builder chat and Workflows in Slack threads
 
 **English** | [한국어](./README.ko.md)
 
-> A proof-of-value (POV) demo that lets your team talk to Elastic's AI Agent and run automation
-> Workflows **right inside Slack — without opening Kibana**. Every result is posted in the message
-> **thread**, with a **deep-link button** to jump into Kibana when you want the full view.
+**Ask an Elastic AI agent and run Elastic Workflows from Slack, without opening Kibana.**
+
+## The problem
+
+Elastic Agent Builder and Elastic Workflows live inside Kibana. Teams work in Slack. Every question
+means switching tools, so the agent gets used less than it could be.
+
+## What it does
+
+- Mention the bot with a question. The agent answers in the thread and shows progress while it
+  reasons, calls tools and writes. Replies in the same thread continue the conversation.
+- Ask for `workflow`, pick one from a list, fill in a form built from the workflow's inputs, and get
+  the result posted back in the thread.
+- Each answer links to the same conversation or execution in Kibana.
+- One Python process with outbound connections only, so a POV runs from a laptop. The
+  [POV to production guide](#pov--production-guide) covers what changes for real use.
+
+This is a POV, not a product. Some APIs it calls can change between minor versions, so check
+[Verify against your stack version](#verify-against-your-stack-version) first.
 
 ---
 
