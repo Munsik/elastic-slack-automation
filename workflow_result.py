@@ -1,4 +1,5 @@
 """Slack display policy for workflow output."""
+import asyncio
 import re
 from typing import Any
 
@@ -87,3 +88,40 @@ def _summarize_execution(execution: Any, logs: Any = None) -> str:
     out.reverse()
     prefix = "이전 메시지 생략 · 최근 30개 표시\n" if len(out) > 30 else ""
     return prefix + "\n\n".join(out[-30:]).strip()
+
+
+def output_of(execution):
+    for key in ("output", "outputs", "result"):
+        value = execution.get(key)
+        if value is not None and value != {} and value != [] and not (
+            isinstance(value, str) and not value.strip()
+        ):
+            return value
+    return None
+
+
+async def poll_execution(api, execution_id, report, sleep=asyncio.sleep):
+    """Caller bounds elapsed time, including requests and progress callbacks."""
+    previous = None
+    delays = (1, 2, 3, 5)
+    attempt = 0
+    while True:
+        await sleep(delays[min(attempt, len(delays) - 1)])
+        attempt += 1
+        try:
+            execution = await api.get_execution(execution_id)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404 and attempt <= 3:
+                continue
+            raise
+        status = (execution.get("status") or "").upper()
+        if status == "COMPLETED":
+            if output_of(execution) is None:
+                final = await api.get_execution(execution_id, output=True)
+                return {**execution, **final}
+            return execution
+        if status in {"WAITING_FOR_INPUT", "SKIPPED", "FAILED", "CANCELLED", "TIMED_OUT"}:
+            return execution
+        if status and status != previous:
+            await report(status)
+            previous = status

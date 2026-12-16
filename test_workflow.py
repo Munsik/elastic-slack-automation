@@ -1,10 +1,10 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
 from elastic import ElasticClient
-from workflow_result import _summarize_execution, limit_output, lookup_error
+from workflow_result import _summarize_execution, limit_output, lookup_error, output_of, poll_execution
 
 
 class WorkflowTest(unittest.IsolatedAsyncioTestCase):
@@ -12,12 +12,16 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.api = ElasticClient("https://example.test", "fake", "lab")
         self.calls = []
 
+    async def asyncTearDown(self):
+        await self.api.aclose()
+
     def mock(self, handler):
         def route(request):
             self.calls.append(request)
             return handler(request)
         client = httpx.AsyncClient(transport=httpx.MockTransport(route))
-        return patch("elastic.httpx.AsyncClient", return_value=client)
+        self.addAsyncCleanup(client.aclose)
+        return patch.object(self.api, "_client", client)
 
     async def test_paging(self):
         def page(req):
@@ -64,3 +68,48 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         text = limit_output("x"*12000 + "final")
         self.assertEqual(len(text), 11900)
         self.assertTrue(text.endswith("final"))
+
+    async def test_compact_poll_then_output(self):
+        states = iter(["pending", "running", "running", "waiting_for_child", "completed"])
+        def handler(req):
+            self.assertEqual(req.url.params["omitStepExecutions"], "true")
+            if req.url.params["includeOutput"] == "true":
+                return httpx.Response(200, json={"status": "completed", "output": False})
+            return httpx.Response(200, json={"status": next(states)})
+        report, sleep = AsyncMock(), AsyncMock()
+        with self.mock(handler):
+            execution = await poll_execution(self.api, "id", report, sleep)
+        self.assertIs(output_of(execution), False)
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(sleep.await_args_list, [call(n) for n in (1, 2, 3, 5, 5)])
+        self.assertEqual(report.await_args_list, [call("PENDING"), call("RUNNING"), call("WAITING_FOR_CHILD")])
+
+    async def test_stop_without_fetching_logs_or_outputs(self):
+        for status in ("skipped", "failed", "cancelled", "timed_out", "waiting_for_input"):
+            with self.mock(lambda req: httpx.Response(200, json={"status": status})):
+                result = await poll_execution(self.api, "id", self.fail, AsyncMock())
+            self.assertEqual(result["status"], status)
+        self.assertEqual(len(self.calls), 5)
+
+    async def test_legacy_query_fallback(self):
+        def handler(req):
+            if req.url.query:
+                return httpx.Response(400)
+            return httpx.Response(200, json={"status": "completed", "output": 0})
+        with self.mock(handler):
+            for _ in range(2):
+                result = await poll_execution(self.api, "id", self.fail, AsyncMock())
+                self.assertEqual(output_of(result), 0)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_privilege_failure_no_retries(self):
+        with self.mock(lambda req: httpx.Response(403)):
+            with self.assertRaises(httpx.HTTPStatusError):
+                await poll_execution(self.api, "x", self.fail, AsyncMock())
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_client_reused_and_closed(self):
+        client = self.api.client
+        self.assertIs(client, self.api.client)
+        await self.api.aclose()
+        self.assertTrue(client.is_closed)

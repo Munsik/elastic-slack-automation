@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 
-import httpx
 import os
 import re
 import ssl
@@ -40,7 +39,7 @@ from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from elastic import ElasticClient
-from workflow_result import _summarize_execution, limit_output, lookup_error
+from workflow_result import _summarize_execution, limit_output, lookup_error, poll_execution, output_of
 
 load_dotenv()
 
@@ -386,6 +385,7 @@ async def on_modal_submit(ack, body, client, view, logger):
     channel, thread_ts, workflow_id = view["private_metadata"].split("|", 2)
 
     # 입력 타입을 알기 위해 워크플로우 스펙을 다시 읽어 name -> type 맵 구성
+    wf_spec = {}
     type_map: dict[str, str] = {}
     try:
         wf_spec = await es.get_workflow(workflow_id)
@@ -430,34 +430,30 @@ async def on_modal_submit(ack, body, client, view, logger):
     execution_id = (run.get("workflowExecutionId") or run.get("executionId")
                     or run.get("execution_id") or run.get("id"))
 
-    # 비동기 실행이면 상태를 폴링하며 진행감 유지
-    outputs: Any = run.get("outputs") or run.get("output")
-    status = run.get("status")
-    last_ex: dict[str, Any] = run if isinstance(run, dict) else {}
-    warning = ""
-    if execution_id and not outputs:
-        for i in range(40):  # 최대 ~40초
-            await asyncio.sleep(1.0)
-            frame = SPINNER[i % len(SPINNER)]
-            try:
-                ex = await es.get_execution(execution_id)
-                last_ex = ex or last_ex
-            except Exception as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404 and i < 3:
-                    continue
-                warning = "상태 조회 실패 · " + lookup_error(exc)
-                break
-            status = (ex.get("status") or "").upper()
-            await client.chat_update(channel=channel, ts=ts,
-                                     text=f"{frame} 실행 중… (status: {status or 'RUNNING'})")
-            if status in ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
-                outputs = ex.get("outputs") or ex.get("output") or ex.get("result")
-                break
+    async def report(status):
+        try:
+            await client.chat_update(channel=channel, ts=ts, text=f"워크플로우 실행 중… ({status})")
+        except Exception:
+            logger.warning("Workflow progress update failed", exc_info=True)
 
-    # 결과 본문 만들기:
-    #  1) 워크플로우 outputs (드묾) → 2) step 출력/console 로그 → 3) 안내
-    result_text = _stringify(outputs).strip() if outputs else ""
-    if not result_text and execution_id and not warning:
+    last_ex = run
+    warning = ""
+    if execution_id and output_of(run) is None:
+        try:
+            last_ex = await asyncio.wait_for(poll_execution(es, execution_id, report), timeout=40)
+        except asyncio.TimeoutError:
+            warning = "40초간 상태 확인을 마쳤습니다. 실행은 취소되지 않았습니다. Kibana에서 확인하세요."
+        except Exception as exc:
+            warning = "실행 조회 실패 · " + lookup_error(exc)
+
+    status = (last_ex.get("status") or "submitted").upper()
+    outputs = output_of(last_ex)
+    if status == "WAITING_FOR_INPUT":
+        warning = "사용자 입력 또는 승인을 기다리고 있습니다. Kibana 실행 화면에서 확인하세요."
+    elif status in {"SKIPPED", "CANCELLED", "TIMED_OUT", "FAILED"}:
+        warning = "워크플로우가 정상 완료되지 않았습니다. Kibana 실행 내역을 확인하세요."
+    result_text = _stringify(outputs).strip()
+    if not result_text and execution_id and not warning and status == "COMPLETED":
         try:
             logs = await asyncio.wait_for(es.get_execution_logs(execution_id), timeout=30)
             if logs.get("truncated"):
@@ -494,8 +490,7 @@ async def on_modal_submit(ack, body, client, view, logger):
         })
     # ai.agent 스텝이 있으면 Agent 대화 히스토리 링크도 노출(가능 시)
     try:
-        wf = await es.get_workflow(workflow_id)
-        if ElasticClient.has_agent_step(wf):
+        if ElasticClient.has_agent_step(wf_spec):
             conv_id = _find_conversation_id(outputs)
             if conv_id:
                 blocks[-1]["elements"].append({
@@ -565,7 +560,7 @@ def _stringify(v: Any) -> str:
         return v
     import json as _json
     try:
-        return "```" + _json.dumps(v, ensure_ascii=False, indent=2)[:2800] + "```"
+        return "```" + _json.dumps(v, ensure_ascii=False, indent=2) + "```"
     except Exception:  # noqa: BLE001
         return str(v)
 
@@ -596,7 +591,10 @@ async def main():
     except Exception as e:  # noqa: BLE001
         print(f"[startup] auth_test 실패(멘션 중복 방지에만 영향): {e}")
     handler = AsyncSocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
-    await handler.start_async()
+    try:
+        await handler.start_async()
+    finally:
+        await es.aclose()
 
 
 if __name__ == "__main__":

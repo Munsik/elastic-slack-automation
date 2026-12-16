@@ -81,9 +81,7 @@ Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은
 ### 시나리오 2 — Workflow 선택 → 변수 입력 → 실행 → 결과
 - `@elastic-agent workflow` → 워크플로우 목록을 **드롭다운**으로 보여줍니다.
 - 선택하면 그 워크플로우가 요구하는 **입력 변수 modal**이 뜹니다(필수/선택, 타입, 기본값, 드롭다운 자동 구성).
-- 제출하면 실행하고, 완료되면 **결과를 스레드에** 표시합니다. 대부분의 워크플로우는 결과를 별도 output으로
-  내보내지 않고 `console` step으로 출력하므로, 봇은 **실행 로그에서 console 메시지를 추출**해 보여줍니다
-  (= Kibana 실행 화면에 보이는 내용).
+- 실행이 완료되면 스레드에 결과를 표시합니다. 결과가 없을 때만 실행 로그에서 메시지를 추출합니다.
 - **🔗 Kibana 실행 보기** 버튼으로 전체 실행 상세로 이동.
 
 ---
@@ -149,8 +147,11 @@ sequenceDiagram
     loop 상태 폴링 (~40s)
       B->>K: GET /api/workflows/executions/{id}
     end
-    B->>K: GET /api/workflows/executions/{id}/logs
-    B->>U: console 결과 추출 + 🔗 Kibana 실행 링크
+    B->>K: GET execution with includeOutput=true
+    opt Completed without output
+      B->>K: GET /api/workflows/executions/{id}/logs
+    end
+    B->>U: 결과 및 Kibana 실행 링크
 ```
 
 ---
@@ -388,6 +389,10 @@ Agent 대화·워크플로우 실행은 raw Elasticsearch가 아니라 **Kibana 
 [Agent Builder SSE](https://www.elastic.co/docs/api/kibana/operation/operation-post-agent-builder-converse-async) · [Workflow logs](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid-logs)
 
 Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순으로 페이지당 100건씩 최대 5,000건을 30초 내에 조회합니다. Slack에는 최근 메시지 30개를 시간순으로 표시하고, 길면 끝부분을 보존합니다. 조회 실패와 생략은 별도로 표시합니다. 실제 배포 환경에서 Space와 API 키 권한을 확인하세요.
+
+상태는 처음에는 1초, 2초, 3초 간격으로, 이후에는 5초 간격으로 최대 40초간 조회합니다. 상태가 바뀔 때만 진행 메시지를 수정합니다. 입력 대기 또는 시간 초과 시 Kibana에서 이어서 확인하세요. 봇은 실행을 취소하거나 자동으로 추적을 재개하지 않습니다.
+
+단계 상세는 `omitStepExecutions=true`로 제외하고 완료 후 `includeOutput=true`로 결과를 요청합니다. 이전 버전에서 옵션을 거부하면 기본 조회로 돌아갑니다. Slack에 공개해도 되는 요약만 반환하도록 워크플로우를 구성하세요. [Execution API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid)
 
 `python -m unittest -v test_workflow`
 
