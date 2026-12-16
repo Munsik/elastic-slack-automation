@@ -9,10 +9,7 @@ elastic.py — Kibana(Agent Builder / Workflows) 호출을 담당하는 얇은 a
   fallback 도 가능하다(README 참고).
 - 인증은 Kibana API Key 하나로 통일한다: Authorization: ApiKey <base64-id:key>
 
-버전 주의 (반드시 본인 스택에서 확인)
-- Agent Builder converse SSE event 이름, Workflows list / execution-status 경로는
-  Tech Preview 라서 9.3 / 9.4 / 9.5 사이에 바뀔 수 있다. 아래는 9.4~9.5 기준이며,
-  코드는 응답 형태를 방어적으로 파싱하도록 작성했다.
+Workflows 실행 로그는 Kibana 9.4+ 공개 API를 사용한다.
 """
 
 from __future__ import annotations
@@ -29,6 +26,8 @@ class ElasticClient:
     def __init__(self, kibana_url: str, api_key: str, space: str = "default"):
         self.kibana_url = kibana_url.rstrip("/")
         self.api_key = api_key
+        self._client: Optional[httpx.AsyncClient] = None
+        self._compact = True
         # default space 는 prefix 가 필요 없다. 그 외 space 는 /s/<space> 를 붙인다.
         self.space_prefix = "" if space in ("", "default") else f"/s/{space}"
         self._headers = {
@@ -38,6 +37,17 @@ class ElasticClient:
         }
 
     # ── URL helpers ────────────────────────────────────────────────────────
+    @property
+    def client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=30)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
     def _api(self, path: str) -> str:
         return f"{self.kibana_url}{self.space_prefix}{path}"
 
@@ -78,46 +88,43 @@ class ElasticClient:
             body["conversation_id"] = conversation_id
 
         url = self._api("/api/agent_builder/converse/async")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
-            async with client.stream("POST", url, headers=self._headers, json=body) as resp:
-                resp.raise_for_status()
-                event_type: Optional[str] = None
-                async for raw in resp.aiter_lines():
-                    line = raw.strip()
-                    if not line:
-                        event_type = None  # 이벤트 경계
-                        continue
-                    if line.startswith("event:"):
-                        event_type = line[len("event:"):].strip()
-                    elif line.startswith("data:"):
-                        payload = line[len("data:"):].strip()
-                        try:
-                            obj = json.loads(payload)
-                        except json.JSONDecodeError:
-                            obj = {"raw": payload}
-                        etype = (event_type or (obj.get("type") if isinstance(obj, dict) else None)
-                                 or "unknown")
-                        # onechat 이벤트는 보통 {"type": ..., "data": {...}} 로 한 단계 감싸진다.
-                        inner = obj.get("data", obj) if isinstance(obj, dict) else {"raw": obj}
-                        if os.environ.get("DEBUG_SSE"):
-                            import json as _j
-                            print(f"[sse] {etype}: {_j.dumps(inner, ensure_ascii=False)[:300]}")
-                        yield {"type": etype, "data": inner}
+        async with self.client.stream("POST", url, headers=self._headers, json=body, timeout=300) as resp:
+            resp.raise_for_status()
+            event_type: Optional[str] = None
+            async for raw in resp.aiter_lines():
+                line = raw.strip()
+                if not line:
+                    event_type = None  # 이벤트 경계
+                    continue
+                if line.startswith("event:"):
+                    event_type = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    payload = line[len("data:"):].strip()
+                    try:
+                        obj = json.loads(payload)
+                    except json.JSONDecodeError:
+                        obj = {"raw": payload}
+                    etype = (event_type or (obj.get("type") if isinstance(obj, dict) else None)
+                             or "unknown")
+                    # onechat 이벤트는 보통 {"type": ..., "data": {...}} 로 한 단계 감싸진다.
+                    inner = obj.get("data", obj) if isinstance(obj, dict) else {"raw": obj}
+                    if os.environ.get("DEBUG_SSE"):
+                        import json as _j
+                        print(f"[sse] {etype}: {_j.dumps(inner, ensure_ascii=False)[:300]}")
+                    yield {"type": etype, "data": inner}
 
     async def list_agents(self) -> list[dict[str, Any]]:
         url = self._api("/api/agent_builder/agents")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(url, headers=self._headers)
-            r.raise_for_status()
-            data = r.json()
-            return data.get("results") or data.get("agents") or data if isinstance(data, list) else data.get("results", [])
+        r = await self.client.get(url, headers=self._headers)
+        r.raise_for_status()
+        data = r.json()
+        return data if isinstance(data, list) else data.get("results") or data.get("agents") or []
 
     async def get_conversation(self, conversation_id: str) -> dict[str, Any]:
         url = self._api(f"/api/agent_builder/conversations/{conversation_id}")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(url, headers=self._headers)
-            r.raise_for_status()
-            return r.json()
+        r = await self.client.get(url, headers=self._headers)
+        r.raise_for_status()
+        return r.json()
 
     # ════════════════════════════════════════════════════════════════════════
     # SCENARIO 2 — Workflows
@@ -125,10 +132,9 @@ class ElasticClient:
     async def list_workflows(self) -> list[dict[str, Any]]:
         """워크플로우 목록. 경로/응답형태는 스택 버전에 따라 다를 수 있어 방어적으로 파싱."""
         url = self._api("/api/workflows")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(url, headers=self._headers)
-            r.raise_for_status()
-            data = r.json()
+        r = await self.client.get(url, headers=self._headers)
+        r.raise_for_status()
+        data = r.json()
         if isinstance(data, list):
             return data
         # 흔한 래핑 키들
@@ -139,10 +145,9 @@ class ElasticClient:
 
     async def get_workflow(self, workflow_id: str) -> dict[str, Any]:
         url = self._api(f"/api/workflows/workflow/{workflow_id}")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(url, headers=self._headers)
-            r.raise_for_status()
-            return r.json()
+        r = await self.client.get(url, headers=self._headers)
+        r.raise_for_status()
+        return r.json()
 
     @staticmethod
     def extract_inputs(workflow: dict[str, Any]) -> list[dict[str, Any]]:
@@ -255,48 +260,53 @@ class ElasticClient:
         """POST /api/workflows/workflow/{id}/run  body: {inputs: {...}}
         보통 executionId 를 즉시 반환하고 실제 실행은 Task Manager 가 비동기로 수행한다."""
         url = self._api(f"/api/workflows/workflow/{workflow_id}/run")
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            r = await client.post(url, headers=self._headers, json={"inputs": inputs})
+        r = await self.client.post(url, headers=self._headers, timeout=60, json={"inputs": inputs})
+        r.raise_for_status()
+        return r.json()
+
+    async def get_execution(self, execution_id: str, *, output: bool = False) -> dict[str, Any]:
+        """Avoid embedded steps while polling. Older Kibana may reject query options."""
+        url = self._api(f"/api/workflows/executions/{execution_id}")
+        params = {"omitStepExecutions": True, "includeOutput": output}
+        r = await self.client.get(url, headers=self._headers,
+                                  params=params if self._compact else None)
+        if r.status_code == 400 and self._compact:
+            r = await self.client.get(url, headers=self._headers)
+            if r.is_success:
+                self._compact = False
+        if r.status_code == 404:
+            legacy = self._api(f"/api/workflows/workflowExecution/{execution_id}")
+            r = await self.client.get(legacy, headers=self._headers)
+        r.raise_for_status()
+        return r.json()
+
+    async def get_execution_logs(self, execution_id: str) -> dict[str, Any]:
+        """Read newest pages first. Only return complete results or flag truncation."""
+        url = self._api(f"/api/workflows/executions/{execution_id}/logs")
+        rows: list[Any] = []
+        for page in range(1, 51):
+            r = await self.client.get(url, headers=self._headers, timeout=15, params={
+                "page": page, "size": 100, "sortOrder": "desc",
+            })
             r.raise_for_status()
-            return r.json()
-
-    async def get_execution(self, execution_id: str) -> dict[str, Any]:
-        """실행 상태 조회. 경로는 버전에 따라 다를 수 있으니 두 후보를 순차 시도."""
-        candidates = [
-            f"/api/workflows/executions/{execution_id}",
-            f"/api/workflows/workflowExecution/{execution_id}",
-        ]
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            last_exc: Optional[Exception] = None
-            for path in candidates:
-                try:
-                    r = await client.get(self._api(path), headers=self._headers)
-                    if r.status_code == 404:
-                        continue
-                    r.raise_for_status()
-                    return r.json()
-                except httpx.HTTPError as e:
-                    last_exc = e
-            if last_exc:
-                raise last_exc
-            return {}
-
-    async def get_execution_logs(self, execution_id: str) -> Any:
-        """실행 로그(=console step 출력 등) best-effort 조회. 경로/형태는 버전마다 다를 수
-        있으므로 여러 후보를 시도하고, 없으면 None 반환."""
-        candidates = [
-            f"/api/workflows/executions/{execution_id}/logs",
-            f"/internal/workflows/executions/{execution_id}/logs",
-            f"/api/workflows/executions/{execution_id}/steps",
-        ]
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            for path in candidates:
-                try:
-                    r = await client.get(self._api(path), headers=self._headers)
-                    if r.status_code in (404, 400):
-                        continue
-                    r.raise_for_status()
-                    return r.json()
-                except httpx.HTTPError:
-                    continue
-        return None
+            body = r.json()
+            if isinstance(body, list):
+                body = {"logs": body}
+            if not isinstance(body, dict) or body.get("page", page) != page:
+                raise ValueError("Unexpected log page")
+            batch = next((body[k] for k in ("logs", "items", "results", "hits", "data")
+                          if isinstance(body.get(k), list)), None)
+            if batch is None:
+                raise ValueError("Missing execution log entries")
+            rows.extend(batch)
+            total = body.get("total")
+            if isinstance(total, int):
+                if len(rows) >= total:
+                    break
+                if not batch:
+                    raise ValueError("Incomplete execution logs")
+            elif len(batch) < 100:
+                break
+        else:
+            return {"logs": rows[::-1], "truncated": True}
+        return {"logs": rows[::-1]}

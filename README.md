@@ -82,9 +82,7 @@ From Slack, you mention the bot to ask the Agent, or pick a workflow and run it 
 - `@elastic-agent workflow` → shows the list of workflows as a **dropdown**.
 - Picking one opens an **input modal** for the variables that workflow requires (required/optional,
   type, defaults, and dropdowns are built automatically).
-- On submit it runs, and when finished the **result is posted in the thread**. Most workflows don't
-  emit a dedicated output — they print via a `console` step — so the bot **extracts the console
-  messages from the execution logs** (i.e. what you'd see in the Kibana execution view).
+- Post the workflow output in the thread. Read logs only for completed runs without an output.
 - An **🔗 Open execution in Kibana** button takes you to the full execution detail.
 
 ---
@@ -150,8 +148,11 @@ sequenceDiagram
     loop poll status (~40s)
       B->>K: GET /api/workflows/executions/{id}
     end
-    B->>K: GET /api/workflows/executions/{id}/logs
-    B->>U: extracted console result + 🔗 Kibana execution link
+    B->>K: GET execution with includeOutput=true
+    opt Completed without output
+      B->>K: GET /api/workflows/executions/{id}/logs
+    end
+    B->>U: Result and Kibana execution link
 ```
 
 ---
@@ -396,11 +397,15 @@ This demo is a **local, proof-of-value setup**. Here's what to change for org-wi
 
 ## Verify against your stack version
 
-**Agent Builder is GA (since 9.3) and Workflows is GA (9.4, enabled by default).** That said, this demo
-calls several APIs whose exact paths and response shapes can still vary by minor version — and a few
-(e.g. the async converse stream and execution logs) aren't all in the public API reference yet. So
-verify the following on your stack (check with `GET kbn:/api/...` in Dev Tools). The client already
-parses responses defensively.
+[Agent Builder SSE](https://www.elastic.co/docs/api/kibana/operation/operation-post-agent-builder-converse-async) · [Workflow logs](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid-logs)
+
+Target Kibana 9.4+ for the public execution logs API. Read up to 50 pages of 100 entries newest first within 30 seconds. Slack shows the latest 30 messages in chronological order and retains the end of long results. Failures and truncation are flagged. Verify space and API key privileges on your deployment.
+
+Poll after delays of 1, 2, 3 and then 5 seconds within a 40-second budget. Update Slack on state changes. On input wait or local timeout, continue in Kibana. The bot does not cancel the run or resume watching automatically.
+
+Skip step details with `omitStepExecutions=true`, then request `includeOutput=true` on completion. Fall back to a plain GET if older deployments reject the options. Configure workflows to return only summaries appropriate for the Slack audience. [Execution API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid)
+
+`python -m unittest -v test_workflow`
 
 | Purpose | Path used by the code | Confidence | Notes |
 |---|---|---|---|
@@ -410,7 +415,7 @@ parses responses defensively.
 | Workflow list | `GET /api/workflows` | Medium | response wrapping key parsed defensively |
 | Workflow definition (inputs) | `GET /api/workflows/workflow/{id}` | Medium | normalizes all 3 formats: list / JSON Schema / dict-of-specs |
 | Execution status | `GET /api/workflows/executions/{id}` (+candidates) | Medium | may return definition+metadata without runtime step outputs |
-| Execution logs (console) | `GET /api/workflows/executions/{id}/logs` (+candidates) | Medium | filters engine lifecycle logs and extracts console messages |
+| Execution logs (console) | `GET /api/workflows/executions/{id}/logs` | Medium | filters engine lifecycle logs and extracts console messages |
 | Kibana deep links | `/app/agent_builder/...`, `/app/workflows/...` | Medium | the app path may be `/app/onechat` — verify in your Kibana URL |
 
 ---
