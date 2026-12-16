@@ -17,7 +17,6 @@ Agent Builder 대화(시나리오 1)와 Workflows 실행(시나리오 2)을 모�
 from __future__ import annotations
 
 import asyncio
-
 import os
 import re
 import ssl
@@ -39,6 +38,7 @@ from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from elastic import ElasticClient
+from workflow_picker import WorkflowPicker
 from workflow_result import _summarize_execution, limit_output, lookup_error, poll_execution, output_of
 
 load_dotenv()
@@ -49,6 +49,7 @@ KIBANA_SPACE = os.environ.get("KIBANA_SPACE", "default")
 DEFAULT_AGENT_ID = os.environ.get("DEFAULT_AGENT_ID", "elastic-ai-agent")
 
 es = ElasticClient(KIBANA_URL, KIBANA_API_KEY, KIBANA_SPACE)
+picker = WorkflowPicker(es, os.getenv("WORKFLOW_TAG", ""), os.getenv("WORKFLOW_SLACK_USERS", ""))
 
 # certifi 기반 SSL 컨텍스트를 Slack 클라이언트에 명시적으로 주입(이중 안전장치).
 # 이 client 는 SocketModeHandler 가 apps.connections.open(=에러 났던 호출)과
@@ -68,7 +69,7 @@ UPDATE_INTERVAL = 1.1
 # ════════════════════════════════════════════════════════════════════════════
 # 스레드 root ts -> Agent Builder conversation_id. 같은 스레드의 후속 질문을
 # 같은 대화로 이어가기 위한 매핑. (데모는 in-memory; 운영은 Redis 등으로 외부화)
-THREAD_CONV: dict[str, str] = {}
+THREAD_CONV: dict[tuple[str, str], str] = {}
 # 봇 자신의 user id (멘션 중복 처리 방지용). main() 에서 auth_test 로 채운다.
 BOT_USER_ID: str | None = None
 
@@ -81,7 +82,7 @@ async def run_agent_turn(client, channel: str, thread_ts: str, text: str, logger
     )
     ts = placeholder["ts"]
 
-    conversation_id: str | None = THREAD_CONV.get(thread_ts)  # 있으면 이어가기
+    conversation_id: str | None = THREAD_CONV.get((channel, thread_ts))  # 있으면 이어가기
     answer_parts: list[str] = []
     final_message: str | None = None
     steps: list[str] = []
@@ -158,8 +159,7 @@ async def run_agent_turn(client, channel: str, thread_ts: str, text: str, logger
                     current_status = "답변 작성 중"
                     await push_update()
             elif etype in ("message_complete", "round_complete"):
-                final_message = (data.get("message_content") or data.get("content")
-                                 or data.get("text") or data.get("message") or final_message)
+                final_message = ElasticClient.final_text(data) or final_message
                 if final_message:
                     current_status = "마무리"
                     await push_update(force=True)
@@ -174,7 +174,7 @@ async def run_agent_turn(client, channel: str, thread_ts: str, text: str, logger
 
     # 다음 후속 질문이 이 대화를 이어가도록 매핑 저장
     if conversation_id:
-        THREAD_CONV[thread_ts] = conversation_id
+        THREAD_CONV[channel, thread_ts] = conversation_id
 
     # 최종 답변 확정: 완성본 > 스트리밍 누적 > 대화 재조회(Kibana엔 분명히 있음)
     answer = (final_message or "".join(answer_parts)).strip()
@@ -245,7 +245,7 @@ async def handle_message(event, client, logger):
     channel = event.get("channel")
     raw = event.get("text") or ""
     # (1) 스레드 답글이어야 하고 (2) 우리가 추적 중인 Agent 대화 스레드여야 함
-    if not thread_ts or thread_ts not in THREAD_CONV:
+    if not thread_ts or (channel, thread_ts) not in THREAD_CONV:
         return
     # 멘션이 포함된 답글은 app_mention 이 처리 → 여기서는 건너뛰어 중복 방지
     if BOT_USER_ID and f"<@{BOT_USER_ID}>" in raw:
@@ -260,48 +260,30 @@ async def handle_message(event, client, logger):
 # SCENARIO 2 — 워크플로우 목록 -> 선택 -> 변수 입력(modal) -> 실행 -> 스레드 결과
 # ════════════════════════════════════════════════════════════════════════════
 async def show_workflow_list(client, channel, thread_ts):
-    try:
-        workflows = await es.list_workflows()
-    except Exception as e:  # noqa: BLE001
-        await client.chat_postMessage(
-            channel=channel, thread_ts=thread_ts,
-            text=f":warning: 워크플로우 목록을 불러오지 못했습니다: `{e}`",
-        )
-        return
-
-    if not workflows:
-        await client.chat_postMessage(
-            channel=channel, thread_ts=thread_ts, text="실행 가능한 워크플로우가 없습니다.",
-        )
-        return
-
-    options = []
-    for w in workflows[:100]:  # static_select 최대 100개
-        wid = w.get("id") or w.get("workflow_id")
-        name = w.get("name") or wid
-        desc = (w.get("description") or "")[:75]
-        options.append({
-            "text": {"type": "plain_text", "text": str(name)[:75]},
-            "description": {"type": "plain_text", "text": desc} if desc else None,
-            "value": str(wid),
-        })
-        if options[-1]["description"] is None:
-            options[-1].pop("description")
-
     await client.chat_postMessage(
         channel=channel, thread_ts=thread_ts,
-        text="실행할 워크플로우를 선택하세요.",
+        text="실행할 워크플로우를 검색하세요.",
         blocks=[{
             "type": "section",
-            "text": {"type": "mrkdwn", "text": "*실행할 워크플로우를 선택하세요* :gear:"},
+            "text": {"type": "mrkdwn", "text": "*워크플로우 선택* · 목록에 없으면 이름을 입력하세요."},
             "accessory": {
-                "type": "static_select",
-                "placeholder": {"type": "plain_text", "text": "워크플로우 선택"},
-                "options": options,
+                "type": "external_select", "min_query_length": 0,
+                "placeholder": {"type": "plain_text", "text": "활성 워크플로우 검색"},
                 "action_id": "select_workflow",
             },
         }],
     )
+
+
+@app.options("select_workflow")
+async def workflow_options(ack, body, payload, logger):
+    user = (body.get("user") or {}).get("id")
+    try:
+        options = await asyncio.wait_for(picker.choices(user, payload.get("value") or ""), 2)
+    except Exception:
+        logger.warning("Workflow search failed", exc_info=True)
+        options = []
+    await ack(options=options)
 
 
 @app.action("select_workflow")
@@ -315,12 +297,12 @@ async def on_select_workflow(ack, body, client, logger):
     trigger_id = body["trigger_id"]
 
     try:
-        wf = await es.get_workflow(workflow_id)
+        wf = await asyncio.wait_for(picker.checked(body["user"]["id"], workflow_id), 2)
         input_specs = ElasticClient.extract_inputs(wf)
     except Exception as e:  # noqa: BLE001
         logger.exception("get_workflow failed")
         await client.chat_postMessage(channel=channel, thread_ts=thread_ts,
-                                      text=f":warning: 워크플로우 정보를 읽지 못했습니다: `{e}`")
+                                      text="워크플로우의 활성 상태, 접근 권한 또는 연결을 확인하세요.")
         return
 
     # 변수 입력 modal 구성
@@ -385,15 +367,17 @@ async def on_modal_submit(ack, body, client, view, logger):
     channel, thread_ts, workflow_id = view["private_metadata"].split("|", 2)
 
     # 입력 타입을 알기 위해 워크플로우 스펙을 다시 읽어 name -> type 맵 구성
-    wf_spec = {}
     type_map: dict[str, str] = {}
     try:
-        wf_spec = await es.get_workflow(workflow_id)
+        wf_spec = await picker.checked(body["user"]["id"], workflow_id)
         for s in ElasticClient.extract_inputs(wf_spec):
             if isinstance(s, dict) and s.get("name"):
                 type_map[s["name"]] = s.get("type", "string")
     except Exception:  # noqa: BLE001
-        pass
+        logger.warning("Workflow recheck failed", exc_info=True)
+        await client.chat_postMessage(channel=channel, thread_ts=thread_ts,
+                                      text="워크플로우를 다시 확인할 수 없어 실행하지 않았습니다.")
+        return
 
     # 입력값 수집 + 타입 변환
     inputs: dict[str, Any] = {}
