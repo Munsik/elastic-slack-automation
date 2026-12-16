@@ -93,7 +93,7 @@ Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은
 ```mermaid
 flowchart LR
     U["👤 사용자"] -->|"@멘션 / 스레드 답글 / 버튼·modal"| S["Slack"]
-    S <-->|"Socket Mode (아웃바운드 WebSocket)"| B["Bolt 봇 (단일 프로세스)<br/>app.py + elastic.py"]
+    S <-->|"Socket Mode (아웃바운드 WebSocket)"| B["Bolt 봇 (단일 프로세스)<br/>app.py + elastic.py<br/>workflow_picker.py + workflow_result.py"]
     B -->|"HTTPS · Authorization: ApiKey"| K["Kibana"]
     subgraph EL["Elastic"]
       K -->|"Agent Builder converse (SSE)"| A["AI Agent + Tools"]
@@ -144,8 +144,9 @@ sequenceDiagram
     B->>U: 검색 결과
     U->>B: 워크플로우 선택
     B->>K: GET /api/workflows/workflow/{id} (inputs 스펙)
-    B->>U: 변수 입력 modal
-    U->>B: 값 입력 후 제출
+    B->>U: 입력 또는 실행 확인 창
+    U->>B: 실행 버튼으로 제출
+    B->>K: 사용자 허용 확인 후 활성 상태와 태그 재조회
     B->>K: POST /api/workflows/workflow/{id}/run {inputs}
     K-->>B: executionId
     loop 상태 폴링 (~40s)
@@ -165,13 +166,14 @@ sequenceDiagram
 **전제**: Python 3.10+, Slack 워크스페이스(앱 설치 권한), Kibana(Agent Builder·Workflows 사용 가능)와 API Key.
 
 ```bash
-git clone <this-repo> && cd <this-repo>
+git clone https://github.com/Munsik/elastic-slack-automation.git
+cd elastic-slack-automation
+test -e .env || cp .env.example .env
+```
 
-# 1) 환경변수 채우기
-cp .env.example .env
-$EDITOR .env            # SLACK_*, KIBANA_* 값 입력
+편집기로 `.env`를 열어 아래 설정표의 필수 값과 테스트용 `WORKFLOW_TAG`, `WORKFLOW_SLACK_USERS`를 채우세요. 키와 토큰을 커밋하지 마세요. 설정을 마친 후에만 시작합니다.
 
-# 2) 실행 (가상환경 생성 + 의존성 설치 + 봇 시작을 한 번에)
+```bash
 ./run.sh
 ```
 
@@ -188,6 +190,43 @@ python app.py
 봇이 뜨면 Slack 채널에 봇을 초대(`/invite @elastic-agent`)한 뒤 멘션해 보세요.
 
 ---
+
+### 첫 5분 점검
+
+Slack 앱과 테스트용 Kibana Space가 준비된 경우의 순서입니다. 처음 설치한다면 아래 상세 셋업에서 앱과 키를 먼저 만드세요.
+
+1. 봇을 비공개 테스트 채널에 초대하세요. 외부 알림, 문서 수정, 티켓 생성이 없는 테스트 워크플로우 하나를 준비합니다. 고정 문자열 `demo-ok`만 출력하고 `slack-demo` 태그를 붙여 활성화하세요. 에이전트에는 조회용 도구만 연결하세요.
+2. `.env`에 아래 두 줄을 **직접 추가**하세요. 예시 ID를 실제 테스트 담당자의 Slack 멤버 ID로 교체한 뒤 봇을 시작합니다. 설정을 변경했다면 프로세스를 다시 시작하세요.
+
+```dotenv
+WORKFLOW_TAG=slack-demo
+WORKFLOW_SLACK_USERS=U0123456789
+```
+
+3. `@elastic-agent workflow`로 이름을 검색합니다. 목록에서 선택한 뒤 **취소**하고 Kibana에 해당 실행이 생성되지 않았는지 확인하세요. 입력이 없어도 확인 창이 열립니다.
+4. 다시 선택하고 **실행**을 한 번 누릅니다. 스레드의 `demo-ok`와 Kibana의 실행 한 건을 대조하세요. 허용 목록 밖의 테스트 계정은 검색 결과가 없어야 합니다. 태그가 다른 워크플로우가 보이거나 실행 건수가 맞지 않으면 공유를 중단합니다.
+5. 질문과 후속 질문은 같은 스레드에서 한 번씩 보내세요. 첫 답변이 끝난 뒤에 후속 질문을 보내고 같은 Kibana 대화가 열리는지 확인합니다.
+
+**권한 경계** 두 변수는 봇의 워크플로우 선택·제출에 적용됩니다. Agent 대화, Agent에 연결한 도구, Slack 채널의 메시지 열람 권한은 개별적으로 관리하세요. 봇은 설정한 Kibana 키를 공유합니다. Slack 멤버 ID가 Elastic 사용자 권한으로 자동 변환되지 않습니다. [API 키 관리](https://www.elastic.co/docs/deploy-manage/api-keys)와 [Workflows](https://www.elastic.co/docs/explore-analyze/workflows)를 참고하세요.
+
+### 실패했을 때 먼저 확인할 것
+
+| 상황 | 확인과 중단 기준 |
+|---|---|
+| 검색 결과가 없음 | 멤버 ID, 태그, 활성 상태, Space, 키 권한을 확인합니다. 같은 검색어는 15초간 캐시됩니다. 제한을 풀어 해결하지 마세요. |
+| 제출했지만 결과가 불명확함 | 채널, 제출 시각, 실행 ID를 기준으로 Kibana에서 먼저 확인합니다. Slack의 상태 추적 종료는 실행 취소를 의미하지 않습니다. 외부 작업이 처리됐는지 알 수 없으면 재제출하지 마세요. |
+| 상태는 완료인데 결과가 없음 | Kibana의 최종 출력과 실행 로그를 확인합니다. 인덱스에만 기록하는 작업은 Slack에 보일 출력이 없을 수 있습니다. |
+| 입력 대기 | Kibana에서 담당자가 이어서 처리합니다. 봇은 대기를 해제하거나 추적을 자동 재개하지 않습니다. |
+
+### 공유 전 검증
+
+의존성을 설치한 가상환경에서 저장소 루트 기준으로 실행합니다. 모의 응답으로 목록 필터와 결과 처리를 확인합니다. 실제 Slack 권한과 워크플로우의 부작용은 위 테스트 채널에서 별도로 확인하세요.
+
+```bash
+python -B -m unittest test_picker test_workflow
+```
+
+운영 전에는 작업별 승인 책임자, 중복 방지 키, 재처리 절차, 키 만료·회수 담당자를 정하세요. Slack에는 요약만 남기고 입력값, 원문 로그, 토큰은 게시하지 마세요. `DEBUG_SSE`와 `DEBUG_WF`는 기본적으로 끄고 합성 데이터가 있는 격리 환경에서만 켭니다.
 
 ## 상세 셋업
 
@@ -229,6 +268,8 @@ settings:
 > manifest를 바꿨다면 **앱을 재설치(reinstall)** 하세요.
 
 ### 2) Kibana API Key 발급
+테스트 전용 계정으로 필요한 Space와 기능, 데이터 범위만 허용하세요. 아래 예시에서 사용하지 않는 권한은 빼고 만료일을 설정한 뒤 접근 범위를 검증하세요.
+
 Kibana **Dev Tools** 또는 Stack Management → API keys. Agent Builder + Workflows 권한이 필요합니다(예시):
 
 ```json
@@ -252,7 +293,7 @@ POST /_security/api_key
 응답의 **`encoded`** 값을 `KIBANA_API_KEY`에 넣습니다. (feature 권한명은 스택 버전에서 확인하세요.)
 
 ### 3) `.env` 채우기
-`.env.example`을 복사해 값을 채웁니다. 각 변수 설명은 파일 안 주석 참고.
+`.env.example`을 새 `.env`로 복사하고 템플릿에 없는 두 워크플로우 변수는 아래 표를 참고해 추가합니다.
 
 | 변수 | 설명 |
 |---|---|
@@ -262,6 +303,8 @@ POST /_security/api_key
 | `KIBANA_API_KEY` | API Key의 base64 `encoded` 값 |
 | `KIBANA_SPACE` | Kibana Space (기본 `default`) |
 | `DEFAULT_AGENT_ID` | 멘션 시 대화할 기본 Agent id |
+| `WORKFLOW_TAG` | 활성 워크플로우에 필요한 태그 하나. 빈 값은 태그 제한 없음 |
+| `WORKFLOW_SLACK_USERS` | 쉼표로 구분한 Slack 멤버 ID. 빈 값은 사용자 제한 없음 |
 | `DEBUG_SSE` / `DEBUG_WF` | (선택) 디버그 출력 |
 
 ---
@@ -275,7 +318,7 @@ POST /_security/api_key
 | 워크플로우 실행 | `@elastic-agent workflow` → 드롭다운 선택 → 변수 입력 → 실행 |
 
 - 시나리오 1의 후속 질문은 **첫 답변이 끝난 뒤** 보내세요. (스레드↔대화 매핑이 턴 완료 시 저장됩니다.)
-- 워크플로우에 입력 변수가 있으면 modal이 뜹니다. 없으면 바로 실행합니다.
+- 입력이 없는 경우에도 확인 창에서 **실행**을 눌러야 제출됩니다. **취소**하면 실행 요청을 보내지 않습니다.
 
 ---
 
@@ -312,6 +355,8 @@ POST /_security/api_key
 .
 ├── app.py            # Slack Bolt 봇: 이벤트/멘션/modal 핸들러, 진행감 렌더링, 결과 표시
 ├── elastic.py        # Kibana(Agent Builder/Workflows) 호출 담당 얇은 async 클라이언트
+├── workflow_picker.py # 검색 캐시와 사용자·태그·활성 상태 확인
+├── workflow_result.py # 실행 상태 추적과 결과 요약
 ├── requirements.txt  # Python 의존성
 ├── run.sh            # venv 구성 + 설치 + 실행 (개발용 디버그 플래그 포함)
 ├── .env.example      # 환경변수 템플릿 (→ .env 로 복사)
@@ -354,10 +399,10 @@ Agent 대화·워크플로우 실행은 raw Elasticsearch가 아니라 **Kibana 
 | **Slack 연결** | Socket Mode (WebSocket) | **HTTP (Events API + Request URL)** | WebSocket은 stateful해 수평 확장이 어렵습니다. HTTP는 공인 endpoint + 서명 검증 + **3초 ACK 후 비동기 워커**로 처리하면 무상태 스케일이 쉽습니다. |
 | **상태 저장** | 인메모리 `THREAD_CONV` dict | **영속 저장소 — 예: 작은 Elasticsearch 인덱스(기존 연결 재사용) 또는 Redis** | 봇 재시작/다중 인스턴스에서도 **Slack thread_ts ↔ conversation_id 매핑**이 유지되어야 멀티턴이 끊기지 않습니다. (대화 *내용* 자체는 이미 Elasticsearch에 영속화됩니다 — 아래 노트 참고.) |
 | **인증/권한** | 공유 API Key 1개 | **사용자별 Elastic 신원 매핑** (Slack user → per-user API Key) | Agent의 tool은 "현재 사용자"로 실행되므로, 사용자별 키로 **RBAC·Space 격리**가 가능합니다. 공유 키는 모두가 같은 권한을 갖게 됩니다. |
-| **비용/쿼터** | 없음 | **토큰 사용량 추적 + 앱 레벨 쿼터** | Agent Builder는 대화별 **토큰 사용량**(consumption API)을 노출합니다 — 이를 모니터링하고 사용자/채널별 rate limit을 앱에서 강제합니다. Workflows 과금: Elastic Cloud Serverless는 실행 단위 과금(2026-05-01부터), Hosted/self-managed는 프로모션 기간(아직 미과금). |
+| **비용/쿼터** | 별도 제한 없음 | 사용자별 호출량과 토큰 예산 설정 | 배포 유형과 계약 조건에 따라 추론 및 Workflow 실행 비용을 확인하세요. |
 | **배포** | 노트북/단일 프로세스 | **무상태 복제본 + LB**, 컨테이너화, **Enterprise Grid org-level 설치** | 가용성·확장성. 봇이 특정 머신에 묶이지 않게 합니다. |
 | **시크릿 관리** | `.env` 파일 | **Secrets Manager / Vault** | 토큰·API Key를 코드/디스크가 아닌 비밀 저장소에서 주입합니다. |
-| **신뢰성** | 단순 폴링/예외 무시 | **재시도·타임아웃·idempotency·DLQ** | Slack 이벤트 재전송, Task Manager 지연, 네트워크 오류를 견디게 합니다. |
+| **신뢰성** | 제한 시간 내 상태 조회 | **재시도·타임아웃·idempotency·DLQ** | Slack 이벤트 재전송, Task Manager 지연, 네트워크 오류를 견디게 합니다. |
 | **관측성** | 콘솔 로그(`DEBUG_*`) | **봇 자체를 Elastic APM/EDOT로 계측** | 봇의 지연·오류·트레이스를 Elastic으로 보내 dogfooding. 운영 가시성 확보. |
 
 > **상태 저장 관련 — Elasticsearch가 이미 하고 있지 않나요?** 부분적으로 맞습니다. 상태는 두 종류입니다.
@@ -423,10 +468,8 @@ Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순�
 - **멘션은 되는데 스레드 답글에 반응이 없음**
   → 봇이 그 채널의 **멤버**인지, manifest에 `message.channels`/`message.groups`가 있는지,
   앱을 **재설치**했는지 확인하세요.
-- **워크플로우 실행은 됐는데 결과가 비어 있음**
-  → 그 워크플로우가 `console`/index 저장으로 끝나는 경우입니다. `./run.sh --debug-wf`로 실행 로그
-  JSON을 확인하세요. console 출력이 로그에 있으면 봇이 추출합니다. 인덱스 저장형은 "Kibana 실행
-  보기"로 확인하거나, 워크플로우 끝에 **요약용 `console` step**을 두는 것을 권장합니다.
+- **워크플로우 결과가 비어 있음**
+  Kibana에서 실행 상태와 출력부터 확인하세요. 외부 동작이 완료됐을 수 있으므로 결과 확인을 위해 재실행하지 마세요.
 - **Agent 답변이 비어 있음**
   → `DEBUG_SSE`로 어떤 이벤트가 오는지 확인하세요. SSE 이벤트 이름이 스택 버전에서 달라졌을 수 있습니다.
 - **Kibana 링크가 404**
