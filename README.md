@@ -396,11 +396,11 @@ This demo is a **local, proof-of-value setup**. Here's what to change for org-wi
 
 ## Verify against your stack version
 
-**Agent Builder is GA (since 9.3) and Workflows is GA (9.4, enabled by default).** That said, this demo
-calls several APIs whose exact paths and response shapes can still vary by minor version — and a few
-(e.g. the async converse stream and execution logs) aren't all in the public API reference yet. So
-verify the following on your stack (check with `GET kbn:/api/...` in Dev Tools). The client already
-parses responses defensively.
+[Agent Builder SSE](https://www.elastic.co/docs/api/kibana/operation/operation-post-agent-builder-converse-async) · [Workflow logs](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid-logs)
+
+Target Kibana 9.4+ for the public execution logs API. Read up to 50 pages of 100 entries newest first within 30 seconds. Slack shows the latest 30 messages in chronological order and retains the end of long results. Failures and truncation are flagged. Verify space and API key privileges on your deployment.
+
+`python -m unittest -v test_workflow`
 
 | Purpose | Path used by the code | Confidence | Notes |
 |---|---|---|---|
@@ -410,7 +410,7 @@ parses responses defensively.
 | Workflow list | `GET /api/workflows` | Medium | response wrapping key parsed defensively |
 | Workflow definition (inputs) | `GET /api/workflows/workflow/{id}` | Medium | normalizes all 3 formats: list / JSON Schema / dict-of-specs |
 | Execution status | `GET /api/workflows/executions/{id}` (+candidates) | Medium | may return definition+metadata without runtime step outputs |
-| Execution logs (console) | `GET /api/workflows/executions/{id}/logs` (+candidates) | Medium | filters engine lifecycle logs and extracts console messages |
+| Execution logs (console) | `GET /api/workflows/executions/{id}/logs` | Medium | filters engine lifecycle logs and extracts console messages |
 | Kibana deep links | `/app/agent_builder/...`, `/app/workflows/...` | Medium | the app path may be `/app/onechat` — verify in your Kibana URL |
 
 ---

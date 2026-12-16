@@ -17,6 +17,8 @@ Agent Builder 대화(시나리오 1)와 Workflows 실행(시나리오 2)을 모�
 from __future__ import annotations
 
 import asyncio
+
+import httpx
 import os
 import re
 import ssl
@@ -38,6 +40,7 @@ from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from elastic import ElasticClient
+from workflow_result import _summarize_execution, limit_output, lookup_error
 
 load_dotenv()
 
@@ -431,6 +434,7 @@ async def on_modal_submit(ack, body, client, view, logger):
     outputs: Any = run.get("outputs") or run.get("output")
     status = run.get("status")
     last_ex: dict[str, Any] = run if isinstance(run, dict) else {}
+    warning = ""
     if execution_id and not outputs:
         for i in range(40):  # 최대 ~40초
             await asyncio.sleep(1.0)
@@ -438,8 +442,11 @@ async def on_modal_submit(ack, body, client, view, logger):
             try:
                 ex = await es.get_execution(execution_id)
                 last_ex = ex or last_ex
-            except Exception:  # noqa: BLE001
-                ex = {}
+            except Exception as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404 and i < 3:
+                    continue
+                warning = "상태 조회 실패 · " + lookup_error(exc)
+                break
             status = (ex.get("status") or "").upper()
             await client.chat_update(channel=channel, ts=ts,
                                      text=f"{frame} 실행 중… (status: {status or 'RUNNING'})")
@@ -450,16 +457,21 @@ async def on_modal_submit(ack, body, client, view, logger):
     # 결과 본문 만들기:
     #  1) 워크플로우 outputs (드묾) → 2) step 출력/console 로그 → 3) 안내
     result_text = _stringify(outputs).strip() if outputs else ""
-    if not result_text and execution_id:
+    if not result_text and execution_id and not warning:
         try:
-            logs = await es.get_execution_logs(execution_id)
-        except Exception:  # noqa: BLE001
+            logs = await asyncio.wait_for(es.get_execution_logs(execution_id), timeout=30)
+            if logs.get("truncated"):
+                warning = "최근 5,000개 로그만 조회했습니다."
+        except Exception as exc:
+            warning = "로그 조회 실패 · " + lookup_error(exc)
             logs = None
         if os.environ.get("DEBUG_WF"):  # 실제 실행/로그 JSON 구조 확인용
             import json as _j
             print("[wf] execution=", _j.dumps(last_ex, ensure_ascii=False)[:2000])
             print("[wf] logs=", _j.dumps(logs, ensure_ascii=False)[:2000] if logs else None)
         result_text = _summarize_execution(last_ex, logs)
+    if warning:
+        result_text = f":warning: {warning}\n실행 상태: {status or 'submitted'}\n" + limit_output(result_text, 11500)
     if not result_text:
         result_text = (f"실행 상태: {status or 'submitted'}\n"
                        "_이 워크플로우는 console 출력/인덱스 저장으로 종료된 것 같습니다. "
@@ -470,7 +482,7 @@ async def on_modal_submit(ack, body, client, view, logger):
         {"type": "section",
          "text": {"type": "mrkdwn", "text": f"*워크플로우 실행 결과* (`{workflow_id}`)"}},
         # 결과 본문은 표준 Markdown 그대로 렌더링.
-        {"type": "markdown", "text": result_text[:11900]},
+        {"type": "markdown", "text": limit_output(result_text)},
         {"type": "actions", "elements": []},
     ]
     if execution_id:
@@ -497,7 +509,7 @@ async def on_modal_submit(ack, body, client, view, logger):
     if not blocks[-1]["elements"]:
         blocks.pop()  # 버튼 없으면 actions 블록 제거
 
-    await client.chat_update(channel=channel, ts=ts, text=result_text[:2900], blocks=blocks)
+    await client.chat_update(channel=channel, ts=ts, text=limit_output(result_text, 2900), blocks=blocks)
 
 
 # url 버튼 클릭은 별도 처리 불필요하지만, Slack 의 'unhandled action' 경고 방지용 ack
@@ -546,71 +558,6 @@ def _extract_conversation_answer(conv: Any) -> str:
 
 
 # 로그 배열이 담길 수 있는 키들
-_LOG_LIST_KEYS = ("logs", "items", "results", "hits", "data")
-# 엔진 lifecycle/디버그 로그(=console 출력이 아님)를 걸러내기 위한 신호
-_ENGINE_ACTIONS = {
-    "workflow-complete", "workflow-start", "workflow-failed", "workflow-cancelled",
-    "step-start", "step-complete", "step-failed", "debug", "scheduled", "scheduling",
-}
-_ENGINE_NOISE = re.compile(
-    r"(workflow execution (completed|started|failed|finished|cancelled)"
-    r"|task transaction|task manager|starting (workflow|step)"
-    r"|step .*(started|completed|finished|failed)|executing step|scheduling)",
-    re.I,
-)
-
-
-def _summarize_execution(execution: Any, logs: Any = None) -> str:
-    """실행 로그에서 console step 의 '렌더된' 메시지만 시간순으로 뽑아 보여준다.
-    엔진 lifecycle/디버그 로그는 제외한다. (execution 객체엔 런타임 step 출력이 없고
-    workflowDefinition 템플릿만 있으므로 거기서는 본문을 만들지 않는다.)"""
-    arr: Any = logs
-    if isinstance(logs, dict):
-        for k in _LOG_LIST_KEYS:
-            if isinstance(logs.get(k), list):
-                arr = logs[k]
-                break
-    if not isinstance(arr, list):
-        return ""
-
-    rows: list[tuple[str, str, Any]] = []
-    for it in arr:
-        if isinstance(it, str):
-            if it.strip():
-                rows.append(("", it.strip(), None))
-            continue
-        if not isinstance(it, dict):
-            continue
-        msg = it.get("message")
-        if not isinstance(msg, str) or not msg.strip():
-            continue
-        if it.get("level") == "debug":
-            continue
-        ad = it.get("additionalData") or {}
-        ev = ad.get("event") or {} if isinstance(ad, dict) else {}
-        action = ev.get("action") if isinstance(ev, dict) else None
-        step_ref = None
-        if isinstance(ad, dict):
-            step_ref = (ad.get("stepName") or ad.get("stepId")
-                        or ad.get("step") or ad.get("stepType"))
-        # step 참조가 없는 엔진 로그는 제외
-        if not step_ref and (action in _ENGINE_ACTIONS or _ENGINE_NOISE.search(msg)):
-            continue
-        rows.append((it.get("timestamp", ""), msg.strip(), step_ref))
-
-    rows.sort(key=lambda r: r[0])  # 오래된 → 최신 (실행 순서)
-
-    out: list[str] = []
-    seen: set[tuple] = set()
-    for _, msg, ref in rows:
-        key = (ref, msg)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(f"*{ref}*\n{msg}" if ref else msg)
-    return "\n\n".join(out[:30]).strip()
-
-
 def _stringify(v: Any) -> str:
     if v is None:
         return ""

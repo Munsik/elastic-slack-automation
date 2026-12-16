@@ -9,10 +9,7 @@ elastic.py — Kibana(Agent Builder / Workflows) 호출을 담당하는 얇은 a
   fallback 도 가능하다(README 참고).
 - 인증은 Kibana API Key 하나로 통일한다: Authorization: ApiKey <base64-id:key>
 
-버전 주의 (반드시 본인 스택에서 확인)
-- Agent Builder converse SSE event 이름, Workflows list / execution-status 경로는
-  Tech Preview 라서 9.3 / 9.4 / 9.5 사이에 바뀔 수 있다. 아래는 9.4~9.5 기준이며,
-  코드는 응답 형태를 방어적으로 파싱하도록 작성했다.
+Workflows 실행 로그는 Kibana 9.4+ 공개 API를 사용한다.
 """
 
 from __future__ import annotations
@@ -267,36 +264,41 @@ class ElasticClient:
             f"/api/workflows/workflowExecution/{execution_id}",
         ]
         async with httpx.AsyncClient(timeout=30.0) as client:
-            last_exc: Optional[Exception] = None
             for path in candidates:
-                try:
-                    r = await client.get(self._api(path), headers=self._headers)
-                    if r.status_code == 404:
-                        continue
-                    r.raise_for_status()
-                    return r.json()
-                except httpx.HTTPError as e:
-                    last_exc = e
-            if last_exc:
-                raise last_exc
-            return {}
+                r = await client.get(self._api(path), headers=self._headers)
+                if r.status_code != 404:
+                    break
+            r.raise_for_status()
+            return r.json()
 
-    async def get_execution_logs(self, execution_id: str) -> Any:
-        """실행 로그(=console step 출력 등) best-effort 조회. 경로/형태는 버전마다 다를 수
-        있으므로 여러 후보를 시도하고, 없으면 None 반환."""
-        candidates = [
-            f"/api/workflows/executions/{execution_id}/logs",
-            f"/internal/workflows/executions/{execution_id}/logs",
-            f"/api/workflows/executions/{execution_id}/steps",
-        ]
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            for path in candidates:
-                try:
-                    r = await client.get(self._api(path), headers=self._headers)
-                    if r.status_code in (404, 400):
-                        continue
-                    r.raise_for_status()
-                    return r.json()
-                except httpx.HTTPError:
-                    continue
-        return None
+    async def get_execution_logs(self, execution_id: str) -> dict[str, Any]:
+        """Read newest pages first. Only return complete results or flag truncation."""
+        url = self._api(f"/api/workflows/executions/{execution_id}/logs")
+        rows: list[Any] = []
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for page in range(1, 51):
+                r = await client.get(url, headers=self._headers, params={
+                    "page": page, "size": 100, "sortOrder": "desc",
+                })
+                r.raise_for_status()
+                body = r.json()
+                if isinstance(body, list):
+                    body = {"logs": body}
+                if not isinstance(body, dict) or body.get("page", page) != page:
+                    raise ValueError("Unexpected log page")
+                batch = next((body[k] for k in ("logs", "items", "results", "hits", "data")
+                              if isinstance(body.get(k), list)), None)
+                if batch is None:
+                    raise ValueError("Missing execution log entries")
+                rows.extend(batch)
+                total = body.get("total")
+                if isinstance(total, int):
+                    if len(rows) >= total:
+                        break
+                    if not batch:
+                        raise ValueError("Incomplete execution logs")
+                elif len(batch) < 100:
+                    break
+            else:
+                return {"logs": rows[::-1], "truncated": True}
+        return {"logs": rows[::-1]}
