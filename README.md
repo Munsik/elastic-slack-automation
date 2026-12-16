@@ -94,7 +94,7 @@ From Slack, you mention the bot to ask the Agent, or pick a workflow and run it 
 ```mermaid
 flowchart LR
     U["👤 User"] -->|"@mention / thread reply / button·modal"| S["Slack"]
-    S <-->|"Socket Mode (outbound WebSocket)"| B["Bolt bot (single process)<br/>app.py + elastic.py"]
+    S <-->|"Socket Mode (outbound WebSocket)"| B["Bolt bot (single process)<br/>app.py + elastic.py<br/>workflow_picker.py + workflow_result.py"]
     B -->|"HTTPS · Authorization: ApiKey"| K["Kibana"]
     subgraph EL["Elastic"]
       K -->|"Agent Builder converse (SSE)"| A["AI Agent + Tools"]
@@ -145,8 +145,9 @@ sequenceDiagram
     B->>U: Matching options
     U->>B: select a workflow
     B->>K: GET /api/workflows/workflow/{id} (inputs spec)
-    B->>U: variable input modal
-    U->>B: enter values and submit
+    B->>U: Input or confirmation dialog
+    U->>B: Submit to run
+    B->>K: Recheck enabled state and tag after user check
     B->>K: POST /api/workflows/workflow/{id}/run {inputs}
     K-->>B: executionId
     loop poll status (~40s)
@@ -167,13 +168,14 @@ sequenceDiagram
 (with Agent Builder · Workflows available) plus an API Key.
 
 ```bash
-git clone <this-repo> && cd <this-repo>
+git clone https://github.com/Munsik/elastic-slack-automation.git
+cd elastic-slack-automation
+test -e .env || cp .env.example .env
+```
 
-# 1) Fill in environment variables
-cp .env.example .env
-$EDITOR .env            # enter SLACK_* and KIBANA_* values
+Edit `.env` using the setup table below. Set both `WORKFLOW_TAG` and `WORKFLOW_SLACK_USERS` for the test before starting. Keep keys and tokens out of version control.
 
-# 2) Run (creates venv + installs deps + starts the bot in one go)
+```bash
 ./run.sh
 ```
 
@@ -189,6 +191,43 @@ python app.py
 Once the bot is up, invite it to a channel (`/invite @elastic-agent`) and mention it.
 
 ---
+
+### First five minutes
+
+Start with an installed Slack app and a test Kibana Space. For a new installation, complete the app and key setup below first.
+
+1. Invite the bot to a private test channel. Enable one workflow tagged `slack-demo` that only returns a fixed `demo-ok` string. Exclude notifications, document changes and ticket creation. Give the test agent read-only tools.
+2. **Add both lines** to `.env`. Replace the sample ID with the tester’s Slack member ID before starting the bot. Restart after configuration changes.
+
+```dotenv
+WORKFLOW_TAG=slack-demo
+WORKFLOW_SLACK_USERS=U0123456789
+```
+
+3. Use `@elastic-agent workflow` to search by name. Select the workflow, **cancel** the dialog and verify that Kibana has no corresponding run. The dialog opens even with no inputs.
+4. Select it again and press **Run** once. Match `demo-ok` in the thread to one execution in Kibana. A test user outside the list should see no choices. Stop rollout if other tags appear or execution counts differ.
+5. Ask the agent one question. After the answer finishes, reply in the same thread and verify that both turns open the same Kibana conversation.
+
+**Access boundaries** apply separately. The two variables restrict workflow selection and submission in the bot. Manage agent conversations, agent tools and channel readership separately. The bot uses a shared Kibana key. Slack membership does not map automatically to Elastic user privileges. See [API key management](https://www.elastic.co/docs/deploy-manage/api-keys) and [Workflows](https://www.elastic.co/docs/explore-analyze/workflows).
+
+### First checks on failure
+
+| Symptom | Check and stop condition |
+|---|---|
+| No choices | Check member ID, tag, enabled state, Space and key permissions. Identical searches are cached for 15 seconds. Keep restrictions in place. |
+| Submission outcome unclear | Check Kibana first using the channel context, submission time and execution ID when available. Slack polling can end while execution continues. Never resubmit while external effects are uncertain. |
+| Completed without a visible result | Inspect final output and logs in Kibana. A workflow that writes only to an index may have nothing to display. |
+| Waiting for input | Continue in Kibana. The bot cannot clear the wait or resume tracking automatically. |
+
+### Verify before sharing
+
+Run from the repository root in the virtual environment with dependencies installed. Mocks exercise selection and result handling. Check real permissions and workflow effects separately in the test channel.
+
+```bash
+python -B -m unittest test_picker test_workflow
+```
+
+Before rollout, assign approval and key rotation owners, define idempotency keys and document recovery. Return summaries only. Keep secrets, raw logs and sensitive inputs out of Slack. Leave `DEBUG_SSE` and `DEBUG_WF` off except in an isolated environment with synthetic data.
 
 ## Detailed setup
 
@@ -230,6 +269,8 @@ Then:
 > scopes. If you changed the manifest, **reinstall the app**.
 
 ### 2) Create a Kibana API Key
+
+Treat the example as a starting point. Grant only the target Space, features and data patterns the demo needs. Remove unused privileges, set an expiration and verify with a dedicated test identity before sharing.
 Kibana **Dev Tools** or Stack Management → API keys. You need Agent Builder + Workflows privileges (example):
 
 ```json
@@ -253,7 +294,7 @@ POST /_security/api_key
 Put the **`encoded`** value from the response into `KIBANA_API_KEY`. (Verify the feature privilege names on your stack version.)
 
 ### 3) Fill in `.env`
-Copy `.env.example` and fill in the values. Each variable is documented in the file's comments.
+Copy `.env.example` to a new `.env` and add the two workflow variables missing from the template.
 
 | Variable | Description |
 |---|---|
@@ -263,6 +304,8 @@ Copy `.env.example` and fill in the values. Each variable is documented in the f
 | `KIBANA_API_KEY` | The API Key's base64 `encoded` value |
 | `KIBANA_SPACE` | Kibana Space (default `default`) |
 | `DEFAULT_AGENT_ID` | Default Agent id to chat with on mention |
+| `WORKFLOW_TAG` | One required tag on enabled workflows. Empty allows any tag. |
+| `WORKFLOW_SLACK_USERS` | Comma-separated member IDs. Empty allows any user in the picker. |
 | `DEBUG_SSE` / `DEBUG_WF` | (optional) debug output |
 
 ---
@@ -277,7 +320,7 @@ Copy `.env.example` and fill in the values. Each variable is documented in the f
 
 - Send Scenario 1 follow-ups **after the first answer completes** (the thread↔conversation mapping is
   saved when the turn finishes).
-- If a workflow has input variables, a modal appears. If not, it runs immediately.
+- Even without inputs, submit the confirmation dialog to run the workflow. Cancel closes it without a run request.
 
 ---
 
@@ -317,6 +360,8 @@ Other options:
 .
 ├── app.py            # Slack Bolt bot: event/mention/modal handlers, progress rendering, result display
 ├── elastic.py        # Thin async client for Kibana (Agent Builder / Workflows) calls
+├── workflow_picker.py # Search cache and user, tag and enabled checks
+├── workflow_result.py # Execution polling and result summaries
 ├── requirements.txt  # Python dependencies
 ├── run.sh            # venv setup + install + run (with dev debug flags)
 ├── .env.example      # Environment variable template (→ copy to .env)
@@ -361,10 +406,10 @@ This demo is a **local, proof-of-value setup**. Here's what to change for org-wi
 | **Slack connection** | Socket Mode (WebSocket) | **HTTP (Events API + Request URL)** | WebSocket is stateful and hard to scale horizontally. HTTP scales statelessly when you use a public endpoint + signature verification + **an async worker after the 3s ACK**. |
 | **State** | in-memory `THREAD_CONV` dict | **a persistent store — e.g. a small Elasticsearch index (reuse the existing connection) or Redis** | Only the **Slack thread_ts ↔ conversation_id mapping** must survive restarts / span instances so multi-turn doesn't break. (The conversation *content* is already durable in Elasticsearch — see note below.) |
 | **Auth / authorization** | one shared API Key | **per-user Elastic identity mapping** (Slack user → per-user API Key) | An Agent's tools run as the "current user," so per-user keys enable **RBAC and Space isolation**. A shared key gives everyone the same privileges. |
-| **Cost / quota** | none | **token-usage tracking + app-level quotas** | Agent Builder exposes per-conversation **token usage** (consumption API) — monitor it and enforce per-user/channel rate limits in the app. Note Workflows billing: execution-based on Elastic Cloud Serverless (from May 1, 2026); Hosted/self-managed are in a promotional period (not yet charged). |
+| **Cost / quota** | No app quota | Track usage and set per-user budgets | Check inference and workflow charges for the deployment and contract. |
 | **Deployment** | laptop / single process | **stateless replicas behind an LB**, containerized, **Enterprise Grid org-level install** | Availability and scalability; the bot shouldn't be tied to one machine. |
 | **Secrets** | `.env` file | **Secrets Manager / Vault** | Inject tokens/API keys from a secret store rather than code/disk. |
-| **Reliability** | simple polling / swallowed errors | **retries · timeouts · idempotency · DLQ** | Tolerate Slack event re-deliveries, Task Manager latency, and network errors. |
+| **Reliability** | bounded polling | **retries · timeouts · idempotency · DLQ** | Tolerate Slack event re-deliveries, Task Manager latency, and network errors. |
 | **Observability** | console logs (`DEBUG_*`) | **instrument the bot with Elastic APM / EDOT** | Send the bot's latency/errors/traces to Elastic (dogfooding) for operational visibility. |
 
 > **A note on state — isn't Elasticsearch already doing this?** Partly, yes. There are two different
@@ -434,10 +479,8 @@ Skip step details with `omitStepExecutions=true`, then request `includeOutput=tr
 - **Mentions work, but thread replies get no response**
   → Check that the bot is a **member of the channel**, that the manifest includes
   `message.channels`/`message.groups`, and that you **reinstalled** the app.
-- **The workflow ran but the result is empty**
-  → That workflow ends via `console`/index write. Run `./run.sh --debug-wf` to inspect the execution
-  log JSON. If console output is in the logs, the bot extracts it. For index-writing workflows, check
-  via "Open execution in Kibana," or add a **summary `console` step** at the end of the workflow.
+- **Empty workflow result**
+  Inspect the existing Kibana execution and output first. Avoid rerunning for diagnostics because external actions may already have completed.
 - **The Agent answer is empty**
   → Use `DEBUG_SSE` to see which events arrive. SSE event names may have changed on your stack version.
 - **Kibana link 404s**
