@@ -79,7 +79,9 @@ Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은
 - 답변 끝에 **🔗 Kibana 대화에서 열기** 버튼 — Kibana의 동일한 대화로 바로 점프.
 
 ### 시나리오 2 — Workflow 선택 → 변수 입력 → 실행 → 결과
-- `@elastic-agent workflow` → 워크플로우 목록을 **드롭다운**으로 보여줍니다.
+- `@elastic-agent workflow`에서 활성 워크플로우를 이름으로 검색하세요. 검색어당 최대 100건을 15초 동안 캐시합니다. 목록이 비어 있으면 검색어를 바꾸거나 연결 상태를 확인하세요.
+- 선택 설정으로 `WORKFLOW_TAG=slack`을 지정하면 해당 태그로 제한합니다. `WORKFLOW_SLACK_USERS=U123,U456`은 Slack 사용자 ID 허용 목록입니다. 비워 두면 별도 사용자 제한이 없습니다. 선택과 제출 시 활성 상태와 허용 조건을 다시 확인합니다. 실행은 기존 Kibana API 키 권한을 사용합니다.
+- Agent 응답은 `round_complete`의 `round.response.message`도 처리합니다. 대화 ID는 채널과 스레드별로 관리합니다.
 - 선택하면 그 워크플로우가 요구하는 **입력 변수 modal**이 뜹니다(필수/선택, 타입, 기본값, 드롭다운 자동 구성).
 - 실행이 완료되면 스레드에 결과를 표시합니다. 결과가 없을 때만 실행 로그에서 메시지를 추출합니다.
 - **🔗 Kibana 실행 보기** 버튼으로 전체 실행 상세로 이동.
@@ -135,9 +137,11 @@ sequenceDiagram
     participant B as Bolt 봇
     participant K as Kibana · Workflows
     U->>B: @elastic-agent workflow
-    B->>K: GET /api/workflows
-    K-->>B: 워크플로우 목록
-    B->>U: 드롭다운 (static_select)
+    B->>U: external_select
+    U->>B: 검색어 입력
+    B->>K: GET /api/workflows?enabled=true&query=...
+    K-->>B: 활성 워크플로우
+    B->>U: 검색 결과
     U->>B: 워크플로우 선택
     B->>K: GET /api/workflows/workflow/{id} (inputs 스펙)
     B->>U: 변수 입력 modal
@@ -394,7 +398,9 @@ Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순�
 
 단계 상세는 `omitStepExecutions=true`로 제외하고 완료 후 `includeOutput=true`로 결과를 요청합니다. 이전 버전에서 옵션을 거부하면 기본 조회로 돌아갑니다. Slack에 공개해도 되는 요약만 반환하도록 워크플로우를 구성하세요. [Execution API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid)
 
-`python -m unittest -v test_workflow`
+[Workflow API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows) · [Slack external select](https://docs.slack.dev/tools/bolt-python/concepts/select-menu-options/)
+
+`python -m unittest discover -v`
 
 | 용도 | 코드가 쓰는 경로 | 확신도 | 비고 |
 |---|---|---|---|

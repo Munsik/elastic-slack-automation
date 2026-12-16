@@ -65,6 +65,17 @@ class ElasticClient:
     # ════════════════════════════════════════════════════════════════════════
     # SCENARIO 1 — Agent Builder
     # ════════════════════════════════════════════════════════════════════════
+    @staticmethod
+    def final_text(data: dict[str, Any]) -> str:
+        current = data.get("round")
+        response = current.get("response") if isinstance(current, dict) else None
+        message = response.get("message") if isinstance(response, dict) else None
+        for value in (message, data.get("message_content"), data.get("content"),
+                      data.get("text"), data.get("message")):
+            if isinstance(value, str) and value.strip():
+                return value
+        return ""
+
     async def converse_stream(
         self,
         user_input: str,
@@ -108,6 +119,10 @@ class ElasticClient:
                              or "unknown")
                     # onechat 이벤트는 보통 {"type": ..., "data": {...}} 로 한 단계 감싸진다.
                     inner = obj.get("data", obj) if isinstance(obj, dict) else {"raw": obj}
+                    if isinstance(inner, dict) and isinstance(inner.get("data"), dict):
+                        inner = inner["data"]
+                    if isinstance(obj, dict) and not event_type:
+                        etype = obj.get("event") or etype
                     if os.environ.get("DEBUG_SSE"):
                         import json as _j
                         print(f"[sse] {etype}: {_j.dumps(inner, ensure_ascii=False)[:300]}")
@@ -129,10 +144,16 @@ class ElasticClient:
     # ════════════════════════════════════════════════════════════════════════
     # SCENARIO 2 — Workflows
     # ════════════════════════════════════════════════════════════════════════
-    async def list_workflows(self) -> list[dict[str, Any]]:
+    async def list_workflows(self, query: str = "", tag: str = "") -> list[dict[str, Any]]:
         """워크플로우 목록. 경로/응답형태는 스택 버전에 따라 다를 수 있어 방어적으로 파싱."""
         url = self._api("/api/workflows")
-        r = await self.client.get(url, headers=self._headers)
+        params = {"enabled": "true", "size": "100", "page": "1",
+                  "sortField": "name", "sortOrder": "asc"}
+        if query:
+            params["query"] = query
+        if tag:
+            params["tags"] = tag
+        r = await self.client.get(url, headers=self._headers, params=params)
         r.raise_for_status()
         data = r.json()
         if isinstance(data, list):

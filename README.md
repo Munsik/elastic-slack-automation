@@ -79,7 +79,9 @@ From Slack, you mention the bot to ask the Agent, or pick a workflow and run it 
 - The answer ends with an **🔗 Open in Kibana** button that jumps to the same conversation in Kibana.
 
 ### Scenario 2 — Pick a workflow → enter variables → run → see results
-- `@elastic-agent workflow` → shows the list of workflows as a **dropdown**.
+- Search enabled workflows by name with `@elastic-agent workflow`. Results are capped at 100 per query and cached for 15 seconds. Refine your query or check connectivity if the list is empty.
+- Optionally set `WORKFLOW_TAG=slack` and a comma-separated Slack user ID allowlist such as `WORKFLOW_SLACK_USERS=U123,U456`. Empty values add no restrictions. Selection and submission recheck eligibility. Execution still uses the configured Kibana API key.
+- The bot reads `round.response.message` on `round_complete` and tracks conversation IDs by channel and thread.
 - Picking one opens an **input modal** for the variables that workflow requires (required/optional,
   type, defaults, and dropdowns are built automatically).
 - Post the workflow output in the thread. Read logs only for completed runs without an output.
@@ -136,9 +138,11 @@ sequenceDiagram
     participant B as Bolt bot
     participant K as Kibana · Workflows
     U->>B: @elastic-agent workflow
-    B->>K: GET /api/workflows
-    K-->>B: workflow list
-    B->>U: dropdown (static_select)
+    B->>U: external_select
+    U->>B: Type a name
+    B->>K: GET /api/workflows?enabled=true&query=...
+    K-->>B: Active workflows
+    B->>U: Matching options
     U->>B: select a workflow
     B->>K: GET /api/workflows/workflow/{id} (inputs spec)
     B->>U: variable input modal
@@ -405,7 +409,9 @@ Poll after delays of 1, 2, 3 and then 5 seconds within a 40-second budget. Updat
 
 Skip step details with `omitStepExecutions=true`, then request `includeOutput=true` on completion. Fall back to a plain GET if older deployments reject the options. Configure workflows to return only summaries appropriate for the Slack audience. [Execution API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows-executions-executionid)
 
-`python -m unittest -v test_workflow`
+[Workflow API](https://www.elastic.co/docs/api/kibana/operation/operation-get-workflows) · [Slack external select](https://docs.slack.dev/tools/bolt-python/concepts/select-menu-options/)
+
+`python -m unittest discover -v`
 
 | Purpose | Path used by the code | Confidence | Notes |
 |---|---|---|---|
