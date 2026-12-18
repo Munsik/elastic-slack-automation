@@ -1,22 +1,20 @@
+[English](README.md) · **한국어**
+
 # Elastic x Slack 봇: Slack 스레드에서 Agent Builder 대화와 Workflows 실행
 
-[English](./README.md) | **한국어**
-
-**Kibana를 열지 않고 Slack에서 Elastic AI agent에게 묻고 Elastic Workflows를 실행합니다.**
+Slack에서 봇을 멘션해 Agent Builder에 질문하세요. 같은 스레드에서 이어서 묻거나 워크플로를 실행할 수 있습니다. 처음에는 테스트 채널에서 실행 결과와 영향을 확인한 워크플로를 사용하세요.
 
 [Engineering Notes](https://munsik.github.io/engineering-notes/) · [Agent Builder와 Workflows 운영](https://munsik.github.io/engineering-notes/search/09-agents-in-production/) · [도구](https://munsik.github.io/engineering-notes/tools/#slack)
 
 ## 해결하려는 문제
 
 Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은 Slack에서 일합니다.
-질문할 때마다 도구를 바꿔야 하니, agent를 쓸 수 있는 만큼 쓰지 못합니다.
+질문할 때마다 Kibana로 이동하면 팀원들이 답변을 함께 보거나 논의를 이어가기 어렵습니다.
 
 ## 하는 일
 
-- 봇을 멘션해서 질문하면 agent가 스레드에 답합니다. 생각하고, tool을 부르고, 답을 쓰는 진행 상황도
-  보여 줍니다. 같은 스레드에 답하면 대화가 이어집니다.
-- `workflow`라고 하면 목록에서 하나를 고르고, workflow 입력값으로 만든 폼을 채우면 결과가 스레드에
-  달립니다.
+- 봇을 멘션해서 질문하면 에이전트가 스레드에 답합니다. 도구 호출과 답변 작성이 어디까지 진행됐는지도 표시됩니다. 같은 스레드에 답하면 대화가 이어집니다.
+- `workflow`를 입력한 뒤 목록에서 실행할 워크플로를 고릅니다. 입력 양식을 채우면 같은 스레드에 결과가 표시됩니다.
 - 답마다 Kibana의 같은 대화나 실행 화면으로 가는 링크가 붙습니다.
 - Python 프로세스 하나이고 밖으로 나가는 연결만 쓰므로 노트북에서 POV를 돌릴 수 있습니다. 실제 운영에서
   무엇이 바뀌는지는 [POV → Production 전환 가이드](#pov--production-전환-가이드)에 있습니다.
@@ -27,26 +25,26 @@ Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은
 ---
 
 ## 목차
-- [이게 뭔가요? (Elastic을 몰라도 OK)](#이게-뭔가요-elastic을-몰라도-ok)
-- [데모로 보여주는 capability](#데모로-보여주는-capability)
+- [봇과 연결되는 구성 요소](#봇과-연결되는-구성-요소)
+- [데모에서 확인할 기능](#데모에서-확인할-기능)
 - [아키텍처 & 데이터 흐름](#아키텍처--데이터-흐름)
 - [빠른 시작](#빠른-시작-quickstart)
-- [상세 셋업](#상세-셋업)
+- [상세 설정](#상세-설정)
 - [사용법](#사용법)
 - [개발/디버그](#개발디버그)
 - [프로젝트 구조](#프로젝트-구조)
 - [왜 이런 구조인가 (핵심 설계)](#왜-이런-구조인가-핵심-설계)
 - [POV → Production 전환 가이드](#pov--production-전환-가이드)
 - [스택 버전에 따라 확인할 것](#스택-버전에-따라-확인할-것)
-- [트러블슈팅](#트러블슈팅)
+- [문제 해결](#문제-해결)
 - [더 알아보기 (공식 Elastic 문서)](#더-알아보기-공식-elastic-문서)
-- [Disclaimer](#disclaimer)
+- [유의 사항](#유의-사항)
 
 ---
 
-## 이게 뭔가요? (Elastic을 몰라도 OK)
+## 봇과 연결되는 구성 요소
 
-이 봇은 **Slack ↔ Elastic** 을 잇는 얇은 다리(bridge)입니다. 배경 지식 세 가지만 알면 됩니다.
+Slack에서 보낸 요청은 다음 세 구성 요소를 거칩니다.
 
 - **Elasticsearch** — 로그·메트릭·트레이스·보안 이벤트 같은 대용량 데이터를 저장·검색하는 엔진.
   운영(Observability)·보안(Security)·검색(Search) 데이터가 여기에 쌓입니다.
@@ -70,7 +68,7 @@ Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은
 
 ---
 
-## 데모로 보여주는 capability
+## 데모에서 확인할 기능
 
 ### 시나리오 1 — Agent Builder와 자연어 대화 (멀티턴)
 - 채널에서 `@elastic-agent <질문>` → Agent가 답합니다.
@@ -195,7 +193,7 @@ python app.py
 
 ### 첫 5분 점검
 
-Slack 앱과 테스트용 Kibana Space가 준비된 경우의 순서입니다. 처음 설치한다면 아래 상세 셋업에서 앱과 키를 먼저 만드세요.
+Slack 앱과 테스트용 Kibana Space가 준비된 경우의 순서입니다. 처음 설치한다면 아래 상세 설정에서 앱과 키를 먼저 만드세요.
 
 1. 봇을 비공개 테스트 채널에 초대하세요. 외부 알림, 문서 수정, 티켓 생성이 없는 테스트 워크플로우 하나를 준비합니다. 고정 문자열 `demo-ok`만 출력하고 `slack-demo` 태그를 붙여 활성화하세요. 에이전트에는 조회용 도구만 연결하세요.
 2. `.env`에 아래 두 줄을 **직접 추가**하세요. 예시 ID를 실제 테스트 담당자의 Slack 멤버 ID로 교체한 뒤 봇을 시작합니다. 설정을 변경했다면 프로세스를 다시 시작하세요.
@@ -230,7 +228,7 @@ python -B -m unittest test_picker test_workflow
 
 운영 전에는 작업별 승인 책임자, 중복 방지 키, 재처리 절차, 키 만료·회수 담당자를 정하세요. Slack에는 요약만 남기고 입력값, 원문 로그, 토큰은 게시하지 마세요. `DEBUG_SSE`와 `DEBUG_WF`는 기본적으로 끄고 합성 데이터가 있는 격리 환경에서만 켭니다.
 
-## 상세 셋업
+## 상세 설정
 
 ### 1) Slack 앱 만들기 (manifest 붙여넣기)
 [api.slack.com/apps](https://api.slack.com/apps) → **Create New App** → **From an app manifest** → 아래 YAML:
@@ -462,7 +460,7 @@ Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순�
 
 ---
 
-## 트러블슈팅
+## 문제 해결
 
 - **`SSL: CERTIFICATE_VERIFY_FAILED`** (macOS / python.org 빌드)
   → `app.py`가 `certifi` 번들을 `SSL_CERT_FILE`로 강제 지정해 해결합니다. 그래도 나면
@@ -490,7 +488,7 @@ Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순�
 
 ---
 
-## Disclaimer
+## 유의 사항
 
 Elastic Solutions Architect가 **Elastic Agent Builder**와 **Elastic Workflows**를 ChatOps 맥락에서
 보여주기 위해 만든 데모/POV 예제입니다. 두 기능 모두 GA(Agent Builder 9.3부터, Workflows 9.4)이지만,
