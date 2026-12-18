@@ -4,6 +4,8 @@
 
 **Kibana를 열지 않고 Slack에서 Elastic AI agent에게 묻고 Elastic Workflows를 실행합니다.**
 
+[Engineering Notes](https://munsik.github.io/engineering-notes/) · [Agent Builder와 Workflows 운영](https://munsik.github.io/engineering-notes/search/09-agents-in-production/) · [도구](https://munsik.github.io/engineering-notes/tools/#slack)
+
 ## 해결하려는 문제
 
 Elastic Agent Builder와 Elastic Workflows는 Kibana 안에 있습니다. 팀은 Slack에서 일합니다.

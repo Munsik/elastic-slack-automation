@@ -4,6 +4,8 @@
 
 **Ask an Elastic AI agent and run Elastic Workflows from Slack, without opening Kibana.**
 
+[Engineering Notes](https://munsik.github.io/engineering-notes/en/) · [Run agents and workflows in production](https://munsik.github.io/engineering-notes/en/search/09-agents-in-production/) · [Tools](https://munsik.github.io/engineering-notes/en/tools/#slack)
+
 ## The problem
 
 Elastic Agent Builder and Elastic Workflows live inside Kibana. Teams work in Slack. Every question
