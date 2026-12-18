@@ -1,8 +1,8 @@
+**English** · [한국어](README.ko.md)
+
 # Elastic x Slack bot: Agent Builder chat and Workflows in Slack threads
 
-**English** | [한국어](./README.ko.md)
-
-**Ask an Elastic AI agent and run Elastic Workflows from Slack, without opening Kibana.**
+Mention the bot in Slack to ask an Agent Builder question. Use the same thread to follow up or run a workflow. Start with a test channel and a workflow whose effects you have checked.
 
 [Engineering Notes](https://munsik.github.io/engineering-notes/en/) · [Run agents and workflows in production](https://munsik.github.io/engineering-notes/en/search/09-agents-in-production/) · [Tools](https://munsik.github.io/engineering-notes/en/tools/#slack)
 
