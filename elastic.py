@@ -22,10 +22,20 @@ import httpx
 import yaml
 
 
+class AgentError(Exception):
+    """Agent Builder가 SSE error 이벤트로 알려 준 실패."""
+
+    def __init__(self, data: dict[str, Any]):
+        error = data.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        super().__init__(str(message or "Agent 실행 오류. Kibana에서 대화를 확인하세요.")[:500])
+
+
 class ElasticClient:
-    def __init__(self, kibana_url: str, api_key: str, space: str = "default"):
+    def __init__(self, kibana_url: str, api_key: str, space: str = "default", verify: Any = True):
         self.kibana_url = kibana_url.rstrip("/")
         self.api_key = api_key
+        self._verify = verify
         self._client: Optional[httpx.AsyncClient] = None
         self._compact = True
         # default space 는 prefix 가 필요 없다. 그 외 space 는 /s/<space> 를 붙인다.
@@ -40,7 +50,7 @@ class ElasticClient:
     @property
     def client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=30)
+            self._client = httpx.AsyncClient(timeout=30, verify=self._verify)
         return self._client
 
     async def aclose(self) -> None:
@@ -93,6 +103,7 @@ class ElasticClient:
           tool_result    — 도구 결과
           message_chunk  — 답변 텍스트 부분
           message_complete / round_complete — 완료
+          error          — 실행 실패. data.error.message에 원인
         """
         body: dict[str, Any] = {"input": user_input, "agent_id": agent_id}
         if conversation_id:
@@ -218,6 +229,7 @@ class ElasticClient:
                 "required": bool(spec.get("required", required)),
                 "default": spec.get("default"),
                 "options": options,
+                "items": (spec.get("items") or {}).get("type"),
                 "description": spec.get("description"),
             }
 
@@ -261,6 +273,11 @@ class ElasticClient:
             if isinstance(value, list):
                 return value
             return [v.strip() for v in str(value).split(",") if v.strip()]
+        if wtype == "object":
+            try:
+                return json.loads(value) if isinstance(value, str) else value
+            except json.JSONDecodeError:
+                return value
         return value
 
     @staticmethod

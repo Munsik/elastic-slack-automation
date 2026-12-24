@@ -199,7 +199,7 @@ Once the bot is up, invite it to a channel (`/invite @elastic-agent`) and mentio
 Start with an installed Slack app and a test Kibana Space. For a new installation, complete the app and key setup below first.
 
 1. Invite the bot to a private test channel. Enable one workflow tagged `slack-demo` that only returns a fixed `demo-ok` string. Exclude notifications, document changes and ticket creation. Give the test agent read-only tools.
-2. **Add both lines** to `.env`. Replace the sample ID with the tester’s Slack member ID before starting the bot. Restart after configuration changes.
+2. Set both values in `.env`. Replace the sample ID with the tester’s Slack member ID before starting the bot. Restart after configuration changes.
 
 ```dotenv
 WORKFLOW_TAG=slack-demo
@@ -226,7 +226,7 @@ WORKFLOW_SLACK_USERS=U0123456789
 Run from the repository root in the virtual environment with dependencies installed. Mocks exercise selection and result handling. Check real permissions and workflow effects separately in the test channel.
 
 ```bash
-python -B -m unittest test_picker test_workflow
+python -B -m unittest discover
 ```
 
 Before rollout, assign approval and key rotation owners, define idempotency keys and document recovery. Return summaries only. Keep secrets, raw logs and sensitive inputs out of Slack. Leave `DEBUG_SSE` and `DEBUG_WF` off except in an isolated environment with synthetic data.
@@ -296,7 +296,7 @@ POST /_security/api_key
 Put the **`encoded`** value from the response into `KIBANA_API_KEY`. (Verify the feature privilege names on your stack version.)
 
 ### 3) Fill in `.env`
-Copy `.env.example` to a new `.env` and add the two workflow variables missing from the template.
+Copy `.env.example` to a new `.env` and fill it in using the table below. The bot names any missing or malformed required value at startup.
 
 | Variable | Description |
 |---|---|
@@ -306,6 +306,7 @@ Copy `.env.example` to a new `.env` and add the two workflow variables missing f
 | `KIBANA_API_KEY` | The API Key's base64 `encoded` value |
 | `KIBANA_SPACE` | Kibana Space (default `default`) |
 | `DEFAULT_AGENT_ID` | Default Agent id to chat with on mention |
+| `KIBANA_CA_CERT` | CA file (PEM) path when a private CA issued the Kibana certificate |
 | `WORKFLOW_TAG` | One required tag on enabled workflows. Empty allows any tag. |
 | `WORKFLOW_SLACK_USERS` | Comma-separated member IDs. Empty allows any user in the picker. |
 | `DEBUG_SSE` / `DEBUG_WF` | (optional) debug output |
@@ -363,6 +364,8 @@ Other options:
 ├── app.py            # Slack Bolt bot: event/mention/modal handlers, progress rendering, result display
 ├── elastic.py        # Thin async client for Kibana (Agent Builder / Workflows) calls
 ├── workflow_picker.py # Search cache and user, tag and enabled checks
+├── workflow_form.py  # Input spec to Slack modal, submitted values back to their types
+├── settings.py       # Startup checks for .env, TLS and the Kibana connection
 ├── workflow_result.py # Execution polling and result summaries
 ├── requirements.txt  # Python dependencies
 ├── run.sh            # venv setup + install + run (with dev debug flags)
@@ -475,16 +478,16 @@ Skip step details with `omitStepExecutions=true`, then request `includeOutput=tr
 
 ## Troubleshooting
 
-- **`SSL: CERTIFICATE_VERIFY_FAILED`** (macOS / python.org build)
-  → `app.py` forces the `certifi` bundle via `SSL_CERT_FILE` to fix this. If it still happens, run
-  `/Applications/Python 3.x/Install Certificates.command` once.
+- **`SSL: CERTIFICATE_VERIFY_FAILED`**
+  → The bot always trusts the `certifi` bundle, so public certificates work as is. If Kibana uses a private CA,
+  set `KIBANA_CA_CERT` to the CA file path. If a corporate proxy inspects TLS, point `SSL_CERT_FILE` at the proxy CA.
 - **Mentions work, but thread replies get no response**
   → Check that the bot is a **member of the channel**, that the manifest includes
   `message.channels`/`message.groups`, and that you **reinstalled** the app.
 - **Empty workflow result**
   Inspect the existing Kibana execution and output first. Avoid rerunning for diagnostics because external actions may already have completed.
 - **The Agent answer is empty**
-  → Use `DEBUG_SSE` to see which events arrive. SSE event names may have changed on your stack version.
+  → Errors reported by Kibana, such as a missing model connector, appear in the thread. Otherwise use `DEBUG_SSE` to see which events arrive. SSE event names may have changed on your stack version.
 - **Kibana link 404s**
   → Verify the deep-link app path (`/app/agent_builder` vs `/app/onechat`, `/app/workflows`) in your
   Kibana and adjust the URL builders in `elastic.py`.
