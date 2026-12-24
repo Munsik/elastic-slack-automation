@@ -1,5 +1,14 @@
 """Filter workflow choices in the bot's Kibana space. Recheck before execution."""
+import re
 import time
+
+_WORKFLOW = re.compile(r"workflows?|워크\s?플로우?", re.I)
+_COMMAND = re.compile(r"목록|리스트|실행|선택|보여\s*줘|열어\s*줘|해\s*줘|좀|\b(?:list|run|show|open|please|me|the)\b|[을를\W]", re.I)
+
+
+def wants_picker(text):
+    """"workflow", "워크플로우 목록 보여줘"는 선택 창으로, 그 밖의 질문은 Agent로 보낸다."""
+    return bool(_WORKFLOW.search(text)) and not _COMMAND.sub("", _WORKFLOW.sub("", text)).strip()
 
 
 def available(workflow, tag=""):

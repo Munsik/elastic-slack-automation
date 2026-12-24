@@ -79,7 +79,7 @@ Slack에서 보낸 요청은 다음 세 구성 요소를 거칩니다.
 - 답변 끝에 **🔗 Kibana 대화에서 열기** 버튼 — Kibana의 동일한 대화로 바로 점프.
 
 ### 시나리오 2 — Workflow 선택 → 변수 입력 → 실행 → 결과
-- `@elastic-agent workflow`에서 활성 워크플로우를 이름으로 검색하세요. 검색어당 최대 100건을 15초 동안 캐시합니다. 목록이 비어 있으면 검색어를 바꾸거나 연결 상태를 확인하세요.
+- `@elastic-agent workflow`나 "워크플로우 목록 보여줘"로 선택 창을 열고 활성 워크플로우를 이름으로 검색하세요. 검색어당 최대 100건을 15초 동안 캐시합니다. 목록이 비어 있으면 검색어를 바꾸거나 연결 상태를 확인하세요.
 - 선택 설정으로 `WORKFLOW_TAG=slack`을 지정하면 해당 태그로 제한합니다. `WORKFLOW_SLACK_USERS=U123,U456`은 Slack 사용자 ID 허용 목록입니다. 비워 두면 별도 사용자 제한이 없습니다. 선택과 제출 시 활성 상태와 허용 조건을 다시 확인합니다. 실행은 기존 Kibana API 키 권한을 사용합니다.
 - Agent 응답은 `round_complete`의 `round.response.message`도 처리합니다. 대화 ID는 채널과 스레드별로 관리합니다.
 - 선택하면 그 워크플로우가 요구하는 **입력 변수 modal**이 뜹니다(필수/선택, 타입, 기본값, 드롭다운 자동 구성).
@@ -196,7 +196,7 @@ python app.py
 Slack 앱과 테스트용 Kibana Space가 준비된 경우의 순서입니다. 처음 설치한다면 아래 상세 설정에서 앱과 키를 먼저 만드세요.
 
 1. 봇을 비공개 테스트 채널에 초대하세요. 외부 알림, 문서 수정, 티켓 생성이 없는 테스트 워크플로우 하나를 준비합니다. 고정 문자열 `demo-ok`만 출력하고 `slack-demo` 태그를 붙여 활성화하세요. 에이전트에는 조회용 도구만 연결하세요.
-2. `.env`에 아래 두 줄을 **직접 추가**하세요. 예시 ID를 실제 테스트 담당자의 Slack 멤버 ID로 교체한 뒤 봇을 시작합니다. 설정을 변경했다면 프로세스를 다시 시작하세요.
+2. `.env`에서 아래 두 값을 채우세요. 예시 ID를 실제 테스트 담당자의 Slack 멤버 ID로 교체한 뒤 봇을 시작합니다. 설정을 변경했다면 프로세스를 다시 시작하세요.
 
 ```dotenv
 WORKFLOW_TAG=slack-demo
@@ -223,7 +223,7 @@ WORKFLOW_SLACK_USERS=U0123456789
 의존성을 설치한 가상환경에서 저장소 루트 기준으로 실행합니다. 모의 응답으로 목록 필터와 결과 처리를 확인합니다. 실제 Slack 권한과 워크플로우의 부작용은 위 테스트 채널에서 별도로 확인하세요.
 
 ```bash
-python -B -m unittest test_picker test_workflow
+python -B -m unittest discover
 ```
 
 운영 전에는 작업별 승인 책임자, 중복 방지 키, 재처리 절차, 키 만료·회수 담당자를 정하세요. Slack에는 요약만 남기고 입력값, 원문 로그, 토큰은 게시하지 마세요. `DEBUG_SSE`와 `DEBUG_WF`는 기본적으로 끄고 합성 데이터가 있는 격리 환경에서만 켭니다.
@@ -293,7 +293,7 @@ POST /_security/api_key
 응답의 **`encoded`** 값을 `KIBANA_API_KEY`에 넣습니다. (feature 권한명은 스택 버전에서 확인하세요.)
 
 ### 3) `.env` 채우기
-`.env.example`을 새 `.env`로 복사하고 템플릿에 없는 두 워크플로우 변수는 아래 표를 참고해 추가합니다.
+`.env.example`을 새 `.env`로 복사하고 아래 표를 참고해 채웁니다. 빠졌거나 형식이 다른 필수 값은 봇을 시작할 때 알려 줍니다.
 
 | 변수 | 설명 |
 |---|---|
@@ -303,6 +303,7 @@ POST /_security/api_key
 | `KIBANA_API_KEY` | API Key의 base64 `encoded` 값 |
 | `KIBANA_SPACE` | Kibana Space (기본 `default`) |
 | `DEFAULT_AGENT_ID` | 멘션 시 대화할 기본 Agent id |
+| `KIBANA_CA_CERT` | Kibana 인증서를 사내 CA로 발급했을 때 CA 파일(PEM) 경로 |
 | `WORKFLOW_TAG` | 활성 워크플로우에 필요한 태그 하나. 빈 값은 태그 제한 없음 |
 | `WORKFLOW_SLACK_USERS` | 쉼표로 구분한 Slack 멤버 ID. 빈 값은 사용자 제한 없음 |
 | `DEBUG_SSE` / `DEBUG_WF` | (선택) 디버그 출력 |
@@ -356,6 +357,8 @@ POST /_security/api_key
 ├── app.py            # Slack Bolt 봇: 이벤트/멘션/modal 핸들러, 진행감 렌더링, 결과 표시
 ├── elastic.py        # Kibana(Agent Builder/Workflows) 호출 담당 얇은 async 클라이언트
 ├── workflow_picker.py # 검색 캐시와 사용자·태그·활성 상태 확인
+├── workflow_form.py  # 입력 스펙 → Slack modal, 제출값 → 원래 타입
+├── settings.py       # 시작 전 .env, TLS, Kibana 연결 확인
 ├── workflow_result.py # 실행 상태 추적과 결과 요약
 ├── requirements.txt  # Python 의존성
 ├── run.sh            # venv 구성 + 설치 + 실행 (개발용 디버그 플래그 포함)
@@ -462,16 +465,16 @@ Kibana 9.4 이상에서 공개 실행 로그 API를 사용합니다. 최신순�
 
 ## 문제 해결
 
-- **`SSL: CERTIFICATE_VERIFY_FAILED`** (macOS / python.org 빌드)
-  → `app.py`가 `certifi` 번들을 `SSL_CERT_FILE`로 강제 지정해 해결합니다. 그래도 나면
-  `/Applications/Python 3.x/Install Certificates.command`를 한 번 실행하세요.
+- **`SSL: CERTIFICATE_VERIFY_FAILED`**
+  → 봇은 항상 `certifi` 번들을 함께 신뢰하므로 공인 인증서는 그대로 동작합니다. Kibana가 사내 CA를 쓰면
+  `KIBANA_CA_CERT`에 CA 파일 경로를 넣으세요. 사내 프록시가 TLS를 검사한다면 `SSL_CERT_FILE`에 프록시 CA를 지정하세요.
 - **멘션은 되는데 스레드 답글에 반응이 없음**
   → 봇이 그 채널의 **멤버**인지, manifest에 `message.channels`/`message.groups`가 있는지,
   앱을 **재설치**했는지 확인하세요.
 - **워크플로우 결과가 비어 있음**
   Kibana에서 실행 상태와 출력부터 확인하세요. 외부 동작이 완료됐을 수 있으므로 결과 확인을 위해 재실행하지 마세요.
 - **Agent 답변이 비어 있음**
-  → `DEBUG_SSE`로 어떤 이벤트가 오는지 확인하세요. SSE 이벤트 이름이 스택 버전에서 달라졌을 수 있습니다.
+  → 모델 connector가 없는 것처럼 Kibana가 알려 준 오류는 스레드에 그대로 나옵니다. 그 밖에는 `DEBUG_SSE`로 어떤 이벤트가 오는지 확인하세요. SSE 이벤트 이름이 스택 버전에서 달라졌을 수 있습니다.
 - **Kibana 링크가 404**
   → 딥링크 앱 경로(`/app/agent_builder` vs `/app/onechat`, `/app/workflows`)를 본인 Kibana에서 확인해
   `elastic.py`의 URL 빌더를 맞추세요.

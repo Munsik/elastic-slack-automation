@@ -19,43 +19,36 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import ssl
+import sys
 from typing import Any
-
-import certifi
-
-# ── macOS / python.org 빌드의 CA 인증서 문제 해결 ────────────────────────────
-# python.org Python(특히 3.13/3.14)은 시스템 키체인을 쓰지 않아 기본 CA 번들이
-# 비어 있을 수 있다(= SSL: CERTIFICATE_VERIFY_FAILED). certifi 번들을 OpenSSL
-# 기본 검증 경로로 지정해 두면 aiohttp(Slack WS/Web API)·httpx(Kibana) 모두
-# 정상 검증된다. 기존에 잘못된 값이 있을 수 있으므로 setdefault 가 아니라 무조건 덮어쓴다.
-os.environ["SSL_CERT_FILE"] = certifi.where()
-print(f"[startup] CA bundle in use: {certifi.where()}")
 
 from dotenv import load_dotenv
 from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
-from elastic import ElasticClient
-from workflow_picker import WorkflowPicker
+import settings
+from elastic import AgentError, ElasticClient
+from workflow_form import input_block, read_value
+from workflow_picker import WorkflowPicker, wants_picker
 from workflow_result import _summarize_execution, limit_output, lookup_error, poll_execution, output_of
 
 load_dotenv()
+if _problems := settings.problems(os.environ):
+    sys.exit("❌ .env를 확인하세요.\n  - " + "\n  - ".join(_problems))
 
 KIBANA_URL = os.environ["KIBANA_URL"]
 KIBANA_API_KEY = os.environ["KIBANA_API_KEY"]
-KIBANA_SPACE = os.environ.get("KIBANA_SPACE", "default")
-DEFAULT_AGENT_ID = os.environ.get("DEFAULT_AGENT_ID", "elastic-ai-agent")
+KIBANA_SPACE = os.environ.get("KIBANA_SPACE") or "default"
+DEFAULT_AGENT_ID = os.environ.get("DEFAULT_AGENT_ID") or "elastic-ai-agent"
 
-es = ElasticClient(KIBANA_URL, KIBANA_API_KEY, KIBANA_SPACE)
+_tls = settings.tls_context(os.environ)
+es = ElasticClient(KIBANA_URL, KIBANA_API_KEY, KIBANA_SPACE, verify=_tls)
 picker = WorkflowPicker(es, os.getenv("WORKFLOW_TAG", ""), os.getenv("WORKFLOW_SLACK_USERS", ""))
 
-# certifi 기반 SSL 컨텍스트를 Slack 클라이언트에 명시적으로 주입(이중 안전장치).
-# 이 client 는 SocketModeHandler 가 apps.connections.open(=에러 났던 호출)과
-# 이후 chat.postMessage 등에 그대로 사용한다.
-_ssl_context = ssl.create_default_context(cafile=certifi.where())
-app = AsyncApp(client=AsyncWebClient(token=os.environ["SLACK_BOT_TOKEN"], ssl=_ssl_context))
+# Socket Mode 연결과 Web API 호출이 모두 이 client의 TLS 설정을 쓴다.
+app = AsyncApp(client=AsyncWebClient(token=os.environ["SLACK_BOT_TOKEN"], ssl=_tls))
 
 # 텍스트 진행감을 주기 위한 braille 스피너 프레임
 SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -123,6 +116,8 @@ async def run_agent_turn(client, channel: str, thread_ts: str, text: str, logger
             etype, data = ev["type"], ev["data"]
             if not isinstance(data, dict):
                 data = {"value": data}
+            if etype == "error":
+                raise AgentError(data)
 
             if etype in ("conversation_id_set", "conversation_created", "conversation_updated"):
                 conversation_id = (
@@ -168,7 +163,7 @@ async def run_agent_turn(client, channel: str, thread_ts: str, text: str, logger
         logger.exception("converse stream failed")
         await client.chat_update(
             channel=channel, ts=ts,
-            text=f":warning: Agent 호출 중 오류가 발생했습니다: `{e}`",
+            text=f":warning: Agent 답변을 받지 못했습니다. {e if isinstance(e, AgentError) else lookup_error(e)}",
         )
         return
 
@@ -218,8 +213,8 @@ async def handle_mention(event, client, logger):
     # 스레드 안에서 멘션되면 그 스레드, 아니면 멘션된 메시지를 부모로 스레드 시작
     thread_ts = event.get("thread_ts") or event["ts"]
 
-    # 시나리오 2 분기: "workflow / 워크플로우" 키워드면 워크플로우 목록을 보여준다
-    if re.search(r"workflow|워크플로우|워크플로", text, re.I):
+    # 시나리오 2 분기: "workflow", "워크플로우 목록"처럼 목록을 여는 말이면 선택 창을 보여준다
+    if wants_picker(text):
         await show_workflow_list(client, channel, thread_ts)
         return
 
@@ -299,7 +294,7 @@ async def on_select_workflow(ack, body, client, logger):
     try:
         wf = await asyncio.wait_for(picker.checked(body["user"]["id"], workflow_id), 2)
         input_specs = ElasticClient.extract_inputs(wf)
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("get_workflow failed")
         await client.chat_postMessage(channel=channel, thread_ts=thread_ts,
                                       text="워크플로우의 활성 상태, 접근 권한 또는 연결을 확인하세요.")
@@ -310,55 +305,27 @@ async def on_select_workflow(ack, body, client, logger):
     if not input_specs:
         blocks.append({"type": "section",
                        "text": {"type": "mrkdwn", "text": "이 워크플로우는 입력 변수가 없습니다. 바로 실행합니다."}})
-    for spec in input_specs:
-        if not isinstance(spec, dict) or not spec.get("name"):
-            continue  # 정규화 후에도 이상한 항목은 건너뜀
-        name = spec["name"]
-        required = bool(spec.get("required", False))
-        wtype = spec.get("type", "string")
-        label = f"{name}" + ("" if required else " (선택)")
-        hint = spec.get("description")
-        element: dict[str, Any]
-        if wtype == "boolean":
-            element = {"type": "static_select", "action_id": "v",
-                       "options": [
-                           {"text": {"type": "plain_text", "text": "true"}, "value": "true"},
-                           {"text": {"type": "plain_text", "text": "false"}, "value": "false"},
-                       ]}
-        elif wtype == "choice" and spec.get("options"):
-            element = {"type": "static_select", "action_id": "v",
-                       "options": [{"text": {"type": "plain_text", "text": str(o)[:75]},
-                                    "value": str(o)}
-                                   for o in spec["options"]]}
-        else:  # string / number / array -> plain_text_input
-            element = {"type": "plain_text_input", "action_id": "v"}
-            if spec.get("default") is not None:
-                element["initial_value"] = str(spec["default"])
-        block = {
-            "type": "input",
-            "block_id": f"in_{name}",
-            "label": {"type": "plain_text", "text": label[:75]},
-            "element": element,
-            "optional": not required,
-        }
-        if hint:
-            block["hint"] = {"type": "plain_text", "text": str(hint)[:150]}
-        blocks.append(block)
+    blocks += [input_block(spec) for spec in input_specs]
 
-    await client.views_open(
-        trigger_id=trigger_id,
-        view={
-            "type": "modal",
-            "callback_id": "run_workflow_modal",
-            # 실행 후 결과를 어디로 보낼지 + 어떤 워크플로우인지 보존
-            "private_metadata": f"{channel}|{thread_ts}|{workflow_id}",
-            "title": {"type": "plain_text", "text": "워크플로우 실행"},
-            "submit": {"type": "plain_text", "text": "실행"},
-            "close": {"type": "plain_text", "text": "취소"},
-            "blocks": blocks or [{"type": "section",
-                                  "text": {"type": "mrkdwn", "text": "실행 준비 완료"}}],
-        },
-    )
+    try:
+        await client.views_open(
+            trigger_id=trigger_id,
+            view={
+                "type": "modal",
+                "callback_id": "run_workflow_modal",
+                # 실행 후 결과를 어디로 보낼지 + 어떤 워크플로우인지 보존
+                "private_metadata": f"{channel}|{thread_ts}|{workflow_id}",
+                "title": {"type": "plain_text", "text": "워크플로우 실행"},
+                "submit": {"type": "plain_text", "text": "실행"},
+                "close": {"type": "plain_text", "text": "취소"},
+                "blocks": blocks or [{"type": "section",
+                                      "text": {"type": "mrkdwn", "text": "실행 준비 완료"}}],
+            },
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("views_open failed")
+        await client.chat_postMessage(channel=channel, thread_ts=thread_ts,
+                                      text=":warning: 입력 창을 열지 못했습니다. 목록에서 다시 선택하세요.")
 
 
 @app.view("run_workflow_modal")
@@ -366,35 +333,20 @@ async def on_modal_submit(ack, body, client, view, logger):
     await ack()  # modal 닫기
     channel, thread_ts, workflow_id = view["private_metadata"].split("|", 2)
 
-    # 입력 타입을 알기 위해 워크플로우 스펙을 다시 읽어 name -> type 맵 구성
-    type_map: dict[str, str] = {}
+    # 실행 직전에 상태와 입력 스펙을 다시 읽고, 고른 값을 원래 타입으로 되돌린다
+    inputs: dict[str, Any] = {}
     try:
         wf_spec = await picker.checked(body["user"]["id"], workflow_id)
-        for s in ElasticClient.extract_inputs(wf_spec):
-            if isinstance(s, dict) and s.get("name"):
-                type_map[s["name"]] = s.get("type", "string")
+        specs = {s["name"]: s for s in ElasticClient.extract_inputs(wf_spec)}
+        for block_id, payload in view["state"]["values"].items():
+            value = read_value(specs[block_id.removeprefix("in_")], payload["v"])
+            if value is not None:
+                inputs[block_id.removeprefix("in_")] = value
     except Exception:  # noqa: BLE001
         logger.warning("Workflow recheck failed", exc_info=True)
         await client.chat_postMessage(channel=channel, thread_ts=thread_ts,
-                                      text="워크플로우를 다시 확인할 수 없어 실행하지 않았습니다.")
+                                      text="워크플로우를 다시 확인할 수 없어 실행하지 않았습니다. 목록에서 다시 선택하세요.")
         return
-
-    # 입력값 수집 + 타입 변환
-    inputs: dict[str, Any] = {}
-    for block_id, payload in view["state"]["values"].items():
-        if not block_id.startswith("in_"):
-            continue
-        name = block_id[3:]
-        val = payload["v"]
-        wtype = type_map.get(name, "string")
-        if val.get("type") == "plain_text_input":
-            text = (val.get("value") or "").strip()
-            if text != "":
-                inputs[name] = ElasticClient.coerce_input(text, wtype)
-        else:  # static_select
-            sel = val.get("selected_option")
-            if sel:
-                inputs[name] = ElasticClient.coerce_input(sel["value"], wtype)
 
     # 진행 메시지
     progress = await client.chat_postMessage(
@@ -408,7 +360,7 @@ async def on_modal_submit(ack, body, client, view, logger):
     except Exception as e:  # noqa: BLE001
         logger.exception("run_workflow failed")
         await client.chat_update(channel=channel, ts=ts,
-                                 text=f":warning: 실행 요청 실패: `{e}`")
+                                 text=f":warning: 실행 요청 실패 · {lookup_error(e)}")
         return
 
     execution_id = (run.get("workflowExecutionId") or run.get("executionId")
@@ -435,7 +387,9 @@ async def on_modal_submit(ack, body, client, view, logger):
     if status == "WAITING_FOR_INPUT":
         warning = "사용자 입력 또는 승인을 기다리고 있습니다. Kibana 실행 화면에서 확인하세요."
     elif status in {"SKIPPED", "CANCELLED", "TIMED_OUT", "FAILED"}:
-        warning = "워크플로우가 정상 완료되지 않았습니다. Kibana 실행 내역을 확인하세요."
+        reason = last_ex.get("error")
+        reason = reason.get("message") if isinstance(reason, dict) else reason
+        warning = "워크플로우가 정상 완료되지 않았습니다. " + (str(reason)[:500] if reason else "Kibana 실행 내역을 확인하세요.")
     result_text = _stringify(outputs).strip()
     if not result_text and execution_id and not warning and status == "COMPLETED":
         try:
@@ -572,11 +526,16 @@ async def main():
         auth = await app.client.auth_test()
         BOT_USER_ID = auth.get("user_id")
         print(f"[startup] bot user id: {BOT_USER_ID}")
+    except SlackApiError as e:
+        sys.exit(f"❌ Slack 인증 실패({e.response['error']}). SLACK_BOT_TOKEN을 확인하세요.")
     except Exception as e:  # noqa: BLE001
-        print(f"[startup] auth_test 실패(멘션 중복 방지에만 영향): {e}")
+        print(f"[startup] Slack 확인 실패, 연결을 계속 시도합니다: {e}")
+    print(f"[startup] {await settings.check_kibana(es, DEFAULT_AGENT_ID)}")
     handler = AsyncSocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
     try:
         await handler.start_async()
+    except SlackApiError as e:
+        sys.exit(f"❌ Socket Mode 연결 실패({e.response['error']}). SLACK_APP_TOKEN과 connections:write scope를 확인하세요.")
     finally:
         await es.aclose()
 
